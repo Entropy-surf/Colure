@@ -69,11 +69,7 @@ extern "C" {
         hmod: CUmodule,
         name: *const c_char,
     ) -> CUresult;
-    pub fn cuFuncSetAttribute(
-        hfunc: CUfunction,
-        attrib: c_int,
-        value: c_int,
-    ) -> CUresult;
+    pub fn cuFuncSetAttribute(hfunc: CUfunction, attrib: c_int, value: c_int) -> CUresult;
     pub fn cuLaunchKernel(
         f: CUfunction,
         grid_dim_x: c_uint,

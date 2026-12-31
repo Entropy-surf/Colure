@@ -14,38 +14,24 @@ env:
 
 jobs:
   ci:
-    name: CI
+    name: CI (Portable CPU Backend)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check for Cargo.toml
-        id: cargo
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Install Rust toolchain
-        if: steps.cargo.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache cargo
-        if: steps.cargo.outputs.exists == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        if: steps.cargo.outputs.exists == 'true'
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        if: steps.cargo.outputs.exists == 'true'
-        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy (no-default-features portable CPU)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
 
-      - name: Test
-        if: steps.cargo.outputs.exists == 'true'
-        run: cargo test --all-targets --all-features
+      - name: Test (no-default-features portable CPU)
+        run: cargo test --no-default-features

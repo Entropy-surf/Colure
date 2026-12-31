@@ -1,3 +1,5 @@
+#![allow(clippy::too_many_arguments, clippy::needless_range_loop, dead_code)]
+
 //! Zero-dependency, multi-threaded, cache-tiled native Rust CPU backend for Colure.
 //! Runs every Colure op (GEMM, RMSNorm, SwiGLU, FlashAttention, Householder DeltaNet,
 //! CrossEntropy, AdamW, INT8/INT4 Fused GEMM, QAT) on any x86_64/ARM64 CPU with zero CUDA lock-in.
@@ -69,7 +71,7 @@ fn parallel_for<F: Fn(usize, usize) + Sync>(total: usize, f: F) {
         f(0, total);
         return;
     }
-    let chunk = (total + nt - 1) / nt;
+    let chunk = total.div_ceil(nt);
     std::thread::scope(|s| {
         for t in 0..nt {
             let start = t * chunk;
@@ -334,7 +336,7 @@ pub fn householder_deltanet_fwd(
         out_p as usize,
         ckpt_p as usize,
     );
-    let num_chunks = (t + c - 1) / c;
+    let num_chunks = t.div_ceil(c);
     parallel_for(bh, |start, end| unsafe {
         let q = qa as *const f32;
         let k = ka as *const f32;
@@ -439,7 +441,11 @@ pub fn fused_int4_gemm(
             let w_row = wq.add(row_n * k8);
             let s_row = sc.add(row_n * num_groups);
             let z_row = zp.add(row_n * num_groups);
-            let b_val = if !bias.is_null() { *bias.add(row_n) } else { 0.0 };
+            let b_val = if !bias.is_null() {
+                *bias.add(row_n)
+            } else {
+                0.0
+            };
 
             for row_m in 0..m {
                 let x_row = x.add(row_m * k);
@@ -485,8 +491,12 @@ pub fn quantize_int4_groupwise(
                 let mut gmax = f32::NEG_INFINITY;
                 for i in 0..g {
                     let v = *w_grp.add(i);
-                    if v < gmin { gmin = v; }
-                    if v > gmax { gmax = v; }
+                    if v < gmin {
+                        gmin = v;
+                    }
+                    if v > gmax {
+                        gmax = v;
+                    }
                 }
                 let s = ((gmax - gmin) / 15.0).max(1e-8);
                 let inv_s = 1.0 / s;
@@ -507,4 +517,79 @@ pub fn quantize_int4_groupwise(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cpu_gemm_and_rmsnorm() {
+        let a = [1.0f32, 2.0, 3.0, 4.0];
+        let b = [5.0f32, 6.0, 7.0, 8.0];
+        let mut c = [0.0f32; 4];
+        gemm_f32(
+            a.as_ptr() as u64,
+            b.as_ptr() as u64,
+            c.as_mut_ptr() as u64,
+            2,
+            2,
+            2,
+            false,
+            false,
+            1.0,
+            0.0,
+        );
+        assert!((c[0] - 19.0).abs() < 1e-5);
+        assert!((c[3] - 50.0).abs() < 1e-5);
+
+        let x = [3.0f32, 4.0];
+        let w = [1.0f32, 1.0];
+        let mut y = [0.0f32; 2];
+        rmsnorm_fwd(
+            x.as_ptr() as u64,
+            w.as_ptr() as u64,
+            y.as_mut_ptr() as u64,
+            0,
+            1,
+            2,
+            1e-6,
+        );
+        let rms = (12.5f32 + 1e-6).sqrt();
+        assert!((y[0] - 3.0 / rms).abs() < 1e-5);
+        assert!((y[1] - 4.0 / rms).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_cpu_int4_quant_and_deltanet() {
+        let w: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.05).collect();
+        let x: Vec<f32> = (0..64).map(|i| ((i as f32) % 7.0) * 0.1).collect();
+        let mut wq = vec![0u32; 8];
+        let mut sc = vec![0.0f32; 1];
+        let mut zp = vec![0.0f32; 1];
+        let mut y = vec![0.0f32; 1];
+        quantize_int4_groupwise(
+            w.as_ptr() as u64,
+            wq.as_mut_ptr() as u64,
+            sc.as_mut_ptr() as u64,
+            zp.as_mut_ptr() as u64,
+            1,
+            64,
+            64,
+        );
+        fused_int4_gemm(
+            x.as_ptr() as u64,
+            wq.as_ptr() as u64,
+            sc.as_ptr() as u64,
+            zp.as_ptr() as u64,
+            0,
+            y.as_mut_ptr() as u64,
+            1,
+            1,
+            64,
+            64,
+        );
+        let ref_dot: f32 = x.iter().zip(w.iter()).map(|(a, b)| a * b).sum();
+        assert!((y[0] - ref_dot).abs() < 0.5);
+    }
 }

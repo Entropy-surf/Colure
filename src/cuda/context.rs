@@ -120,7 +120,10 @@ impl CudaRuntime {
 
     #[inline]
     pub fn sync(&self) -> Result<(), String> {
-        check_cu(unsafe { cuStreamSynchronize(self.stream) }, "cuStreamSynchronize")
+        check_cu(
+            unsafe { cuStreamSynchronize(self.stream) },
+            "cuStreamSynchronize",
+        )
     }
 
     pub fn launch(
@@ -155,7 +158,10 @@ impl CudaRuntime {
         if bytes == 0 {
             return Ok(());
         }
-        check_cu(unsafe { cuMemcpyHtoD_v2(dst, src, bytes) }, "cuMemcpyHtoD_v2")
+        check_cu(
+            unsafe { cuMemcpyHtoD_v2(dst, src, bytes) },
+            "cuMemcpyHtoD_v2",
+        )
     }
 
     pub fn dtoh(&self, dst: *mut c_void, src: CUdeviceptr, bytes: usize) -> Result<(), String> {
@@ -163,7 +169,10 @@ impl CudaRuntime {
             return Ok(());
         }
         self.sync()?;
-        check_cu(unsafe { cuMemcpyDtoH_v2(dst, src, bytes) }, "cuMemcpyDtoH_v2")
+        check_cu(
+            unsafe { cuMemcpyDtoH_v2(dst, src, bytes) },
+            "cuMemcpyDtoH_v2",
+        )
     }
 
     pub fn dtod(&self, dst: CUdeviceptr, src: CUdeviceptr, bytes: usize) -> Result<(), String> {

@@ -70,7 +70,10 @@ impl CachingAllocator {
         if res != 0 {
             // Reclaim cached blocks and retry once
             self.empty_cache();
-            check_cu(unsafe { cuMemAlloc_v2(&mut ptr, size) }, "cuMemAlloc_v2(retry)")?;
+            check_cu(
+                unsafe { cuMemAlloc_v2(&mut ptr, size) },
+                "cuMemAlloc_v2(retry)",
+            )?;
         }
 
         self.live_blocks.insert(ptr, size);

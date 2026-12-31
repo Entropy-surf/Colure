@@ -372,10 +372,20 @@ pub fn flash_attn_bwd(
     ];
     // Wait: flash_attn_bwd_dq_f32 has 14 args (includes causal)
     let mut params_dq_full: [*mut c_void; 14] = [
-        params_dq[0], params_dq[1], params_dq[2], params_dq[3],
-        params_dq[4], params_dq[5], params_dq[6], params_dq[7],
-        params_dq[8], params_dq[9], params_dq[10], params_dq[11],
-        params_dq[12], &mut causal as *mut _ as *mut c_void,
+        params_dq[0],
+        params_dq[1],
+        params_dq[2],
+        params_dq[3],
+        params_dq[4],
+        params_dq[5],
+        params_dq[6],
+        params_dq[7],
+        params_dq[8],
+        params_dq[9],
+        params_dq[10],
+        params_dq[11],
+        params_dq[12],
+        &mut causal as *mut _ as *mut c_void,
     ];
     rt.launch(
         func_dq,
@@ -509,7 +519,10 @@ pub fn elementwise_binary(
     n: i64,
 ) -> Result<(), String> {
     ensure_all_kernels(rt)?;
-    let func = rt.kernels.get(kernel_name).ok_or_else(|| format!("Unknown kernel {}", kernel_name))?;
+    let func = rt
+        .kernels
+        .get(kernel_name)
+        .ok_or_else(|| format!("Unknown kernel {}", kernel_name))?;
     let threads = 256u32;
     let blocks = div_ceil(n as u64, threads as u64);
     let mut a = a;
@@ -533,7 +546,10 @@ pub fn elementwise_unary(
     n: i64,
 ) -> Result<(), String> {
     ensure_all_kernels(rt)?;
-    let func = rt.kernels.get(kernel_name).ok_or_else(|| format!("Unknown kernel {}", kernel_name))?;
+    let func = rt
+        .kernels
+        .get(kernel_name)
+        .ok_or_else(|| format!("Unknown kernel {}", kernel_name))?;
     let threads = 256u32;
     let blocks = div_ceil(n as u64, threads as u64);
     let mut x = x;
@@ -941,7 +957,13 @@ pub fn householder_deltanet_fwd(
         &mut c as *mut _ as *mut c_void,
         &mut eps as *mut _ as *mut c_void,
     ];
-    rt.launch(func, (bh as u32, 1, 1), (d as u32, 1, 1), smem_bytes, &mut params)
+    rt.launch(
+        func,
+        (bh as u32, 1, 1),
+        (d as u32, 1, 1),
+        smem_bytes,
+        &mut params,
+    )
 }
 
 pub fn householder_deltanet_bwd(
@@ -1007,7 +1029,13 @@ pub fn householder_deltanet_bwd(
         &mut c as *mut _ as *mut c_void,
         &mut eps as *mut _ as *mut c_void,
     ];
-    let res = rt.launch(func, (bh as u32, 1, 1), (d as u32, 1, 1), smem_bytes, &mut params);
+    let res = rt.launch(
+        func,
+        (bh as u32, 1, 1),
+        (d as u32, 1, 1),
+        smem_bytes,
+        &mut params,
+    );
     rt.allocator.free(m_replay);
     res
 }
@@ -1043,7 +1071,13 @@ pub fn gemm_fp16_tc(
         &mut a_f16 as *mut _ as *mut c_void,
         &mut n_a as *mut _ as *mut c_void,
     ];
-    rt.launch(cast_to_f16, (div_ceil(a_elems as u64, 256), 1, 1), (threads, 1, 1), 0, &mut p_a)?;
+    rt.launch(
+        cast_to_f16,
+        (div_ceil(a_elems as u64, 256), 1, 1),
+        (threads, 1, 1),
+        0,
+        &mut p_a,
+    )?;
 
     let mut b_src = b;
     let mut n_b = b_elems;
@@ -1052,10 +1086,24 @@ pub fn gemm_fp16_tc(
         &mut b_f16 as *mut _ as *mut c_void,
         &mut n_b as *mut _ as *mut c_void,
     ];
-    rt.launch(cast_to_f16, (div_ceil(b_elems as u64, 256), 1, 1), (threads, 1, 1), 0, &mut p_b)?;
+    rt.launch(
+        cast_to_f16,
+        (div_ceil(b_elems as u64, 256), 1, 1),
+        (threads, 1, 1),
+        0,
+        &mut p_b,
+    )?;
 
-    let (op_b, lda) = if trans_b { (CUBLAS_OP_T, k) } else { (CUBLAS_OP_N, n) };
-    let (op_a, ldb) = if trans_a { (CUBLAS_OP_T, m) } else { (CUBLAS_OP_N, k) };
+    let (op_b, lda) = if trans_b {
+        (CUBLAS_OP_T, k)
+    } else {
+        (CUBLAS_OP_N, n)
+    };
+    let (op_a, ldb) = if trans_a {
+        (CUBLAS_OP_T, m)
+    } else {
+        (CUBLAS_OP_N, k)
+    };
 
     let res = check_cublas(
         unsafe {
@@ -1137,7 +1185,11 @@ pub fn householder_deltanet_wy_fwd(
     let mut chunk_decay = rt.allocator.alloc(decay_bytes)?;
     let mut o_padded = rt.allocator.alloc(cd_bytes)?;
     let own_m_states = m_ckpt == 0;
-    let mut m_states = if own_m_states { rt.allocator.alloc(dd_bytes)? } else { m_ckpt };
+    let mut m_states = if own_m_states {
+        rt.allocator.alloc(dd_bytes)?
+    } else {
+        m_ckpt
+    };
 
     let one: f32 = 1.0;
     let zero: f32 = 0.0;
@@ -1174,22 +1226,42 @@ pub fn householder_deltanet_wy_fwd(
         &mut c_i as *mut _ as *mut c_void,
         &mut eps_f as *mut _ as *mut c_void,
     ];
-    let mut res = rt.launch(f_norm, (num_chunks as u32, bh as u32, 1), (c as u32, 1, 1), 0, &mut p_norm);
+    let mut res = rt.launch(
+        f_norm,
+        (num_chunks as u32, bh as u32, 1),
+        (c as u32, 1, 1),
+        0,
+        &mut p_norm,
+    );
 
     // 2. Tensor-Core Strided Batched GEMM: KK = Kh[C, D] @ Kh[C, D]^T  (row-major -> col-major Kh^T @ Kh)
     if res.is_ok() {
         res = check_cublas(
             unsafe {
                 cublasGemmStridedBatchedEx(
-                    rt.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    c, c, d,
+                    rt.cublas,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    c,
+                    c,
+                    d,
                     &one as *const f32 as *const c_void,
-                    kh_buf as *const c_void, CUDA_R_32F, d, (c * d) as i64,
-                    kh_buf as *const c_void, CUDA_R_32F, d, (c * d) as i64,
+                    kh_buf as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
+                    kh_buf as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
                     &zero as *const f32 as *const c_void,
-                    tmat_buf as *mut c_void, CUDA_R_32F, c, (c * c) as i64,
+                    tmat_buf as *mut c_void,
+                    CUDA_R_32F,
+                    c,
+                    (c * c) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_kk_gemm",
@@ -1201,15 +1273,29 @@ pub fn householder_deltanet_wy_fwd(
         res = check_cublas(
             unsafe {
                 cublasGemmStridedBatchedEx(
-                    rt.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    c, c, d,
+                    rt.cublas,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    c,
+                    c,
+                    d,
                     &one as *const f32 as *const c_void,
-                    kh_buf as *const c_void, CUDA_R_32F, d, (c * d) as i64,
-                    qh_buf as *const c_void, CUDA_R_32F, d, (c * d) as i64,
+                    kh_buf as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
+                    qh_buf as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
                     &zero as *const f32 as *const c_void,
-                    aqk_buf as *mut c_void, CUDA_R_32F, c, (c * c) as i64,
+                    aqk_buf as *mut c_void,
+                    CUDA_R_32F,
+                    c,
+                    (c * c) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_qk_gemm",
@@ -1227,7 +1313,13 @@ pub fn householder_deltanet_wy_fwd(
             &mut tc_i as *mut _ as *mut c_void,
             &mut c_i as *mut _ as *mut c_void,
         ];
-        res = rt.launch(f_tri, (total_chunks as u32, 1, 1), (c as u32, 1, 1), 0, &mut p_tri);
+        res = rt.launch(
+            f_tri,
+            (total_chunks as u32, 1, 1),
+            (c as u32, 1, 1),
+            0,
+            &mut p_tri,
+        );
     }
 
     // 5. Tensor-Core Strided Batched GEMM: U = T[C, C] @ Bv[C, D] and Wkey = T[C, C] @ Bk[C, D]
@@ -1235,15 +1327,29 @@ pub fn householder_deltanet_wy_fwd(
         res = check_cublas(
             unsafe {
                 cublasGemmStridedBatchedEx(
-                    rt.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    d, c, c,
+                    rt.cublas,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    d,
+                    c,
+                    c,
                     &one as *const f32 as *const c_void,
-                    bv_buf as *const c_void, CUDA_R_32F, d, (c * d) as i64,
-                    tmat_buf as *const c_void, CUDA_R_32F, c, (c * c) as i64,
+                    bv_buf as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
+                    tmat_buf as *const c_void,
+                    CUDA_R_32F,
+                    c,
+                    (c * c) as i64,
                     &zero as *const f32 as *const c_void,
-                    u_buf as *mut c_void, CUDA_R_32F, d, (c * d) as i64,
+                    u_buf as *mut c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_u_gemm",
@@ -1253,15 +1359,29 @@ pub fn householder_deltanet_wy_fwd(
         res = check_cublas(
             unsafe {
                 cublasGemmStridedBatchedEx(
-                    rt.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    d, c, c,
+                    rt.cublas,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    d,
+                    c,
+                    c,
                     &one as *const f32 as *const c_void,
-                    bk_buf as *const c_void, CUDA_R_32F, d, (c * d) as i64,
-                    tmat_buf as *const c_void, CUDA_R_32F, c, (c * c) as i64,
+                    bk_buf as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
+                    tmat_buf as *const c_void,
+                    CUDA_R_32F,
+                    c,
+                    (c * c) as i64,
                     &zero as *const f32 as *const c_void,
-                    wkey_buf as *mut c_void, CUDA_R_32F, d, (c * d) as i64,
+                    wkey_buf as *mut c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_wkey_gemm",
@@ -1296,7 +1416,9 @@ pub fn householder_deltanet_wy_fwd(
                 &mut cd_i as *mut _ as *mut c_void,
             ];
             res = rt.launch(f_copy_chunk, (bh as u32, 1, 1), (256, 1, 1), 0, &mut p_cp);
-            if res.is_err() { break; }
+            if res.is_err() {
+                break;
+            }
 
             // 6b. Tensor-Core GEMM: W[bh, chunk] = U[bh, chunk] - Wkey[bh, chunk] @ M_cur[bh]
             // Row-major: C[C, D] = -1 * A[C, D] @ B[D, D] + 1 * C[C, D]
@@ -1304,20 +1426,36 @@ pub fn householder_deltanet_wy_fwd(
             res = check_cublas(
                 unsafe {
                     cublasGemmStridedBatchedEx(
-                        rt.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                        d, c, d,
+                        rt.cublas,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_N,
+                        d,
+                        c,
+                        d,
                         &neg_one as *const f32 as *const c_void,
-                        m_cur as *const c_void, CUDA_R_32F, d, stride_dd,
-                        (wkey_buf + chunk_byte_off) as *const c_void, CUDA_R_32F, d, stride_cd,
+                        m_cur as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_dd,
+                        (wkey_buf + chunk_byte_off) as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_cd,
                         &one as *const f32 as *const c_void,
-                        (w_buf + chunk_byte_off) as *mut c_void, CUDA_R_32F, d, stride_cd,
+                        (w_buf + chunk_byte_off) as *mut c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_cd,
                         bh,
-                        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                     )
                 },
                 "wy_rec_w_gemm",
             );
-            if res.is_err() { break; }
+            if res.is_err() {
+                break;
+            }
 
             // 6c. Save M_cur -> M_states[bh, chunk] and scale M_cur *= Chunk_decay[bh, chunk]
             let mut p_sd: [*mut c_void; 7] = [
@@ -1330,7 +1468,9 @@ pub fn householder_deltanet_wy_fwd(
                 &mut dd_i as *mut _ as *mut c_void,
             ];
             res = rt.launch(f_save_decay, (bh as u32, 1, 1), (256, 1, 1), 0, &mut p_sd);
-            if res.is_err() { break; }
+            if res.is_err() {
+                break;
+            }
 
             // 6d. Tensor-Core GEMM: M_cur[bh] += K_decayed[bh, chunk]^T @ W[bh, chunk]
             // Row-major: M[D, D] += K[C, D]^T @ W[C, D]
@@ -1338,20 +1478,36 @@ pub fn householder_deltanet_wy_fwd(
             res = check_cublas(
                 unsafe {
                     cublasGemmStridedBatchedEx(
-                        rt.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                        d, d, c,
+                        rt.cublas,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_T,
+                        d,
+                        d,
+                        c,
                         &one as *const f32 as *const c_void,
-                        (w_buf + chunk_byte_off) as *const c_void, CUDA_R_32F, d, stride_cd,
-                        (k_decayed + chunk_byte_off) as *const c_void, CUDA_R_32F, d, stride_cd,
+                        (w_buf + chunk_byte_off) as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_cd,
+                        (k_decayed + chunk_byte_off) as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_cd,
                         &one as *const f32 as *const c_void,
-                        m_cur as *mut c_void, CUDA_R_32F, d, stride_dd,
+                        m_cur as *mut c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_dd,
                         bh,
-                        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                     )
                 },
                 "wy_rec_m_gemm",
             );
-            if res.is_err() { break; }
+            if res.is_err() {
+                break;
+            }
         }
     }
     rt.allocator.free(m_cur);
@@ -1361,15 +1517,29 @@ pub fn householder_deltanet_wy_fwd(
         res = check_cublas(
             unsafe {
                 cublasGemmStridedBatchedEx(
-                    rt.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    d, c, d,
+                    rt.cublas,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    d,
+                    c,
+                    d,
                     &one as *const f32 as *const c_void,
-                    m_states as *const c_void, CUDA_R_32F, d, (d * d) as i64,
-                    q_scaled as *const c_void, CUDA_R_32F, d, (c * d) as i64,
+                    m_states as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (d * d) as i64,
+                    q_scaled as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
                     &zero as *const f32 as *const c_void,
-                    o_padded as *mut c_void, CUDA_R_32F, d, (c * d) as i64,
+                    o_padded as *mut c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_inter_chunk_gemm",
@@ -1379,15 +1549,29 @@ pub fn householder_deltanet_wy_fwd(
         res = check_cublas(
             unsafe {
                 cublasGemmStridedBatchedEx(
-                    rt.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    d, c, c,
+                    rt.cublas,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    d,
+                    c,
+                    c,
                     &one as *const f32 as *const c_void,
-                    w_buf as *const c_void, CUDA_R_32F, d, (c * d) as i64,
-                    aqk_buf as *const c_void, CUDA_R_32F, c, (c * c) as i64,
+                    w_buf as *const c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
+                    aqk_buf as *const c_void,
+                    CUDA_R_32F,
+                    c,
+                    (c * c) as i64,
                     &one as *const f32 as *const c_void,
-                    o_padded as *mut c_void, CUDA_R_32F, d, (c * d) as i64,
+                    o_padded as *mut c_void,
+                    CUDA_R_32F,
+                    d,
+                    (c * d) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_intra_chunk_gemm",
@@ -1516,7 +1700,13 @@ pub fn kv_cache_update(
         &mut h as *mut _ as *mut c_void,
         &mut d as *mut _ as *mut c_void,
     ];
-    rt.launch(func, (div_ceil(total, 256), 1, 1), (256, 1, 1), 0, &mut params)
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
 }
 
 pub fn flash_attn_decode(
@@ -1606,5 +1796,11 @@ extern "C" __global__ void {name}({arg_decls}float* __restrict__ out, long long 
     }
     params.push(&mut out_p as *mut CUdeviceptr as *mut c_void);
     params.push(&mut n_i as *mut i64 as *mut c_void);
-    rt.launch(func, (div_ceil(n as u64, 256), 1, 1), (256, 1, 1), 0, &mut params)
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
 }

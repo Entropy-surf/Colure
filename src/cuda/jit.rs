@@ -57,7 +57,8 @@ impl KernelCache {
         let opt_std = CString::new("--std=c++17").unwrap();
         let options = [opt_arch.as_ptr(), opt_fast.as_ptr(), opt_std.as_ptr()];
 
-        let compile_res = unsafe { nvrtcCompileProgram(prog, options.len() as i32, options.as_ptr()) };
+        let compile_res =
+            unsafe { nvrtcCompileProgram(prog, options.len() as i32, options.as_ptr()) };
         if compile_res != NVRTC_SUCCESS {
             let mut log_size: usize = 0;
             unsafe {

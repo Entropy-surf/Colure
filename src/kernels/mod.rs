@@ -28,10 +28,8 @@ pub fn ensure_all_kernels(rt: &mut CudaRuntime) -> Result<(), String> {
         )?;
     }
     if rt.kernels.get("quantize_int4_groupwise_f32").is_none() {
-        rt.kernels.compile_and_register(
-            quant::QUANT_KERNELS_SRC,
-            quant::QUANT_KERNEL_NAMES,
-        )?;
+        rt.kernels
+            .compile_and_register(quant::QUANT_KERNELS_SRC, quant::QUANT_KERNEL_NAMES)?;
     }
     if rt.kernels.get("householder_deltanet_fwd_f32").is_none() {
         rt.kernels.compile_and_register(
@@ -46,10 +44,8 @@ pub fn ensure_all_kernels(rt: &mut CudaRuntime) -> Result<(), String> {
         )?;
     }
     if rt.kernels.get("cast_f32_to_f16").is_none() {
-        rt.kernels.compile_and_register(
-            amp::AMP_KERNELS_SRC,
-            amp::AMP_KERNEL_NAMES,
-        )?;
+        rt.kernels
+            .compile_and_register(amp::AMP_KERNELS_SRC, amp::AMP_KERNEL_NAMES)?;
     }
     Ok(())
 }

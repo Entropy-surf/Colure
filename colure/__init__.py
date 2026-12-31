@@ -3,7 +3,7 @@ from .io import load, load_state_dict, save, state_dict
 from .nn import create_llm
 from .trainer import Trainer
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 from .tensor import (
     Parameter,
     Tensor,

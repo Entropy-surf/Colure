@@ -525,6 +525,125 @@ def test_layernorm_tokenizer_and_sampling():
     print(f"  [PASS] {'generate.topk_topp_reppenalty':<35s} generated {len(out_ids)} tokens cleanly")
 
 
+def test_v090_fused_splits_trainer_and_presets():
+    np.random.seed(90)
+
+    # 1. Fused split_qkv (fwd + bwd dx parity vs torch.chunk(..., 3, dim=-1))
+    qkv_np = np.random.randn(4, 16, 3 * 64).astype(np.float32)
+    dq_np = np.random.randn(4, 16, 64).astype(np.float32)
+    dk_np = np.random.randn(4, 16, 64).astype(np.float32)
+    dv_np = np.random.randn(4, 16, 64).astype(np.float32)
+
+    qkv_c = colure.Tensor.from_numpy(qkv_np, requires_grad=True)
+    qc, kc, vc = colure.split_qkv(qkv_c)
+    qc.backward(colure.Tensor.from_numpy(dq_np))
+    kc.backward(colure.Tensor.from_numpy(dk_np))
+    vc.backward(colure.Tensor.from_numpy(dv_np))
+
+    qkv_t = torch.tensor(qkv_np, device="cuda", requires_grad=True)
+    qt, kt, vt = torch.chunk(qkv_t, 3, dim=-1)
+    loss_t = (
+        (qt * torch.tensor(dq_np, device="cuda")).sum()
+        + (kt * torch.tensor(dk_np, device="cuda")).sum()
+        + (vt * torch.tensor(dv_np, device="cuda")).sum()
+    )
+    loss_t.backward()
+
+    assert_close(qc.numpy(), qt.detach().cpu().numpy(), atol=1e-5, name="split_qkv.fwd.q")
+    assert_close(kc.numpy(), kt.detach().cpu().numpy(), atol=1e-5, name="split_qkv.fwd.k")
+    assert_close(vc.numpy(), vt.detach().cpu().numpy(), atol=1e-5, name="split_qkv.fwd.v")
+    assert_close(qkv_c.grad.numpy(), qkv_t.grad.cpu().numpy(), atol=1e-5, name="split_qkv.bwd.dx")
+
+    # 2. Fused split_gate_up (fwd + bwd dx parity vs torch.chunk(..., 2, dim=-1))
+    gu_np = np.random.randn(4, 16, 2 * 96).astype(np.float32)
+    dg_np = np.random.randn(4, 16, 96).astype(np.float32)
+    du_np = np.random.randn(4, 16, 96).astype(np.float32)
+
+    gu_c = colure.Tensor.from_numpy(gu_np, requires_grad=True)
+    gc, uc = colure.split_gate_up(gu_c)
+    gc.backward(colure.Tensor.from_numpy(dg_np))
+    uc.backward(colure.Tensor.from_numpy(du_np))
+
+    gu_t = torch.tensor(gu_np, device="cuda", requires_grad=True)
+    gt, ut = torch.chunk(gu_t, 2, dim=-1)
+    loss_gu_t = (
+        (gt * torch.tensor(dg_np, device="cuda")).sum()
+        + (ut * torch.tensor(du_np, device="cuda")).sum()
+    )
+    loss_gu_t.backward()
+
+    assert_close(gc.numpy(), gt.detach().cpu().numpy(), atol=1e-5, name="split_gate_up.fwd.g")
+    assert_close(uc.numpy(), ut.detach().cpu().numpy(), atol=1e-5, name="split_gate_up.fwd.u")
+    assert_close(gu_c.grad.numpy(), gu_t.grad.cpu().numpy(), atol=1e-5, name="split_gate_up.bwd.dx")
+
+    # 2b. Super-fused swiglu_packed (fwd + bwd dgu parity vs torch.chunk + F.silu)
+    dy_gu_np = np.random.randn(4, 16, 96).astype(np.float32)
+    gu_pc = colure.Tensor.from_numpy(gu_np, requires_grad=True)
+    y_pc = colure.swiglu_packed(gu_pc)
+    y_pc.backward(colure.Tensor.from_numpy(dy_gu_np))
+
+    gu_pt = torch.tensor(gu_np, device="cuda", requires_grad=True)
+    gt_p, ut_p = torch.chunk(gu_pt, 2, dim=-1)
+    y_pt = F.silu(gt_p) * ut_p
+    y_pt.backward(torch.tensor(dy_gu_np, device="cuda"))
+
+    assert_close(y_pc.numpy(), y_pt.detach().cpu().numpy(), atol=1e-5, name="swiglu_packed.fwd")
+    assert_close(gu_pc.grad.numpy(), gu_pt.grad.cpu().numpy(), atol=1e-5, name="swiglu_packed.bwd.dgu")
+
+    # 2c. Super-fused split_qkv_rope with release_input=True (fwd + bwd parity vs split_qkv + rope)
+    B_r, T_r, H_r, hd_r = 2, 16, 4, 32
+    qkv_r_np = np.random.randn(B_r, T_r, 3 * H_r * hd_r).astype(np.float32)
+    dq_r_np = np.random.randn(B_r, T_r, H_r, hd_r).astype(np.float32)
+    dk_r_np = np.random.randn(B_r, T_r, H_r, hd_r).astype(np.float32)
+    dv_r_np = np.random.randn(B_r, T_r, H_r, hd_r).astype(np.float32)
+
+    qkv_fc = colure.Tensor.from_numpy(qkv_r_np, requires_grad=True)
+    qf, kf, vf = colure.split_qkv_rope(qkv_fc, H_r, hd_r, pos_offset=3, theta_base=10000.0, release_input=True)
+    assert qkv_fc._buf.ptr == 0, "Expected qkv_fc buffer to be freed immediately"
+    qf.backward(colure.Tensor.from_numpy(dq_r_np))
+    kf.backward(colure.Tensor.from_numpy(dk_r_np))
+    vf.backward(colure.Tensor.from_numpy(dv_r_np))
+
+    qkv_ref = colure.Tensor.from_numpy(qkv_r_np, requires_grad=True)
+    qr, kr, vr = colure.split_qkv(qkv_ref)
+    qr = colure.rope(qr.view(B_r, T_r, H_r, hd_r), pos_offset=3, theta_base=10000.0)
+    kr = colure.rope(kr.view(B_r, T_r, H_r, hd_r), pos_offset=3, theta_base=10000.0)
+    vr = vr.view(B_r, T_r, H_r, hd_r)
+    qr.backward(colure.Tensor.from_numpy(dq_r_np))
+    kr.backward(colure.Tensor.from_numpy(dk_r_np))
+    vr.backward(colure.Tensor.from_numpy(dv_r_np))
+
+    assert_close(qf.numpy(), qr.numpy(), atol=1e-5, name="split_qkv_rope.fwd.q")
+    assert_close(kf.numpy(), kr.numpy(), atol=1e-5, name="split_qkv_rope.fwd.k")
+    assert_close(vf.numpy(), vr.numpy(), atol=1e-5, name="split_qkv_rope.fwd.v")
+    assert_close(qkv_fc.grad.numpy(), qkv_ref.grad.numpy(), atol=1e-5, name="split_qkv_rope.bwd.dqkv")
+
+    # 3. create_llm preset + summary + Trainer(amp=True) + quantize(4) + chat
+    model = colure.create_llm("nano", vocab_size=280, arch="hybrid")
+    summary = model.summary()
+    assert "ColureLLM(" in summary and "Parameters:" in summary
+    print(f"  [PASS] {'llm.create_preset_&_summary':<35s} {model.num_parameters():,} params")
+
+    x_np = np.random.randint(0, 256, size=(2, 16), dtype=np.int32)
+    y_np = np.roll(x_np, -1, axis=1)
+    xc = colure.Tensor.from_numpy(x_np)
+    yc = colure.Tensor.from_numpy(y_np)
+
+    trainer = colure.Trainer(model, lr=4e-3, amp=True)
+    stats = trainer.fit(xc, yc, steps=10)
+    assert {"losses", "tok_per_sec", "peak_vram_mb"}.issubset(stats.keys())
+    assert len(stats["losses"]) == 10
+    assert stats["losses"][-1] < stats["losses"][0], f"Trainer loss did not decrease: {stats['losses'][0]} -> {stats['losses'][-1]}"
+    print(f"  [PASS] {'trainer.fit_amp':<35s} loss {stats['losses'][0]:.3f} -> {stats['losses'][-1]:.3f}, {stats['tok_per_sec']:.0f} tok/s")
+
+    qstats = model.quantize(bits=4)
+    assert qstats["compression_ratio"] > 1.0
+    tok = colure.tokenizer.ByteTokenizer()
+    reply = model.chat("Hello Colure", tok, max_new_tokens=8, temperature=0.8)
+    assert isinstance(reply, str) and reply.startswith("Hello Colure")
+    print(f"  [PASS] {'llm.quantize_&_chat':<35s} {qstats['compression_ratio']:.2f}x compression, len={len(reply)}")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -542,4 +661,5 @@ if __name__ == "__main__":
     test_kv_and_deltanet_cached_decode()
     test_superset_jit_peft_io_conv_optim()
     test_layernorm_tokenizer_and_sampling()
+    test_v090_fused_splits_trainer_and_presets()
     print("\nALL TESTS PASSED!")

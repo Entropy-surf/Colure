@@ -2267,3 +2267,294 @@ pub fn layernorm_bwd(
     ];
     rt.launch(func, (n as u32, 1, 1), (threads, 1, 1), 0, &mut params)
 }
+
+pub fn split_3(
+    rt: &mut CudaRuntime,
+    src: CUdeviceptr,
+    o0: CUdeviceptr,
+    o1: CUdeviceptr,
+    o2: CUdeviceptr,
+    n: i32,
+    d: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("split_3_f32").unwrap();
+    let total = (n as u64) * (d as u64);
+    let mut src = src;
+    let mut o0 = o0;
+    let mut o1 = o1;
+    let mut o2 = o2;
+    let mut n = n;
+    let mut d = d;
+    let mut params: [*mut c_void; 6] = [
+        &mut src as *mut _ as *mut c_void,
+        &mut o0 as *mut _ as *mut c_void,
+        &mut o1 as *mut _ as *mut c_void,
+        &mut o2 as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn concat_3(
+    rt: &mut CudaRuntime,
+    i0: CUdeviceptr,
+    i1: CUdeviceptr,
+    i2: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: i32,
+    d: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("concat_3_f32").unwrap();
+    let total = (n as u64) * (d as u64);
+    let mut i0 = i0;
+    let mut i1 = i1;
+    let mut i2 = i2;
+    let mut dst = dst;
+    let mut n = n;
+    let mut d = d;
+    let mut params: [*mut c_void; 6] = [
+        &mut i0 as *mut _ as *mut c_void,
+        &mut i1 as *mut _ as *mut c_void,
+        &mut i2 as *mut _ as *mut c_void,
+        &mut dst as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn split_2(
+    rt: &mut CudaRuntime,
+    src: CUdeviceptr,
+    o0: CUdeviceptr,
+    o1: CUdeviceptr,
+    n: i32,
+    d: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("split_2_f32").unwrap();
+    let total = (n as u64) * (d as u64);
+    let mut src = src;
+    let mut o0 = o0;
+    let mut o1 = o1;
+    let mut n = n;
+    let mut d = d;
+    let mut params: [*mut c_void; 5] = [
+        &mut src as *mut _ as *mut c_void,
+        &mut o0 as *mut _ as *mut c_void,
+        &mut o1 as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn concat_2(
+    rt: &mut CudaRuntime,
+    i0: CUdeviceptr,
+    i1: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: i32,
+    d: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("concat_2_f32").unwrap();
+    let total = (n as u64) * (d as u64);
+    let mut i0 = i0;
+    let mut i1 = i1;
+    let mut dst = dst;
+    let mut n = n;
+    let mut d = d;
+    let mut params: [*mut c_void; 5] = [
+        &mut i0 as *mut _ as *mut c_void,
+        &mut i1 as *mut _ as *mut c_void,
+        &mut dst as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn swiglu_packed_fwd(
+    rt: &mut CudaRuntime,
+    gu: CUdeviceptr,
+    out: CUdeviceptr,
+    n: i32,
+    h: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("swiglu_packed_fwd_f32").unwrap();
+    let total = (n as u64) * (h as u64);
+    let mut gu = gu;
+    let mut out = out;
+    let mut n = n;
+    let mut h = h;
+    let mut params: [*mut c_void; 4] = [
+        &mut gu as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn swiglu_packed_bwd(
+    rt: &mut CudaRuntime,
+    dout: CUdeviceptr,
+    gu: CUdeviceptr,
+    dgu: CUdeviceptr,
+    n: i32,
+    h: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("swiglu_packed_bwd_f32").unwrap();
+    let total = (n as u64) * (h as u64);
+    let mut dout = dout;
+    let mut gu = gu;
+    let mut dgu = dgu;
+    let mut n = n;
+    let mut h = h;
+    let mut params: [*mut c_void; 5] = [
+        &mut dout as *mut _ as *mut c_void,
+        &mut gu as *mut _ as *mut c_void,
+        &mut dgu as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv_rope(
+    rt: &mut CudaRuntime,
+    qkv: CUdeviceptr,
+    q: CUdeviceptr,
+    k: CUdeviceptr,
+    v: CUdeviceptr,
+    b: i32,
+    t: i32,
+    h: i32,
+    hd: i32,
+    pos_offset: i32,
+    theta_base: f32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("split_qkv_rope_f32").unwrap();
+    let total = (b as u64) * (t as u64) * (h as u64) * ((hd / 2) as u64);
+    let mut qkv = qkv;
+    let mut q = q;
+    let mut k = k;
+    let mut v = v;
+    let mut b = b;
+    let mut t = t;
+    let mut h = h;
+    let mut hd = hd;
+    let mut pos_offset = pos_offset;
+    let mut theta_base = theta_base;
+    let mut params: [*mut c_void; 10] = [
+        &mut qkv as *mut _ as *mut c_void,
+        &mut q as *mut _ as *mut c_void,
+        &mut k as *mut _ as *mut c_void,
+        &mut v as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut t as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+        &mut hd as *mut _ as *mut c_void,
+        &mut pos_offset as *mut _ as *mut c_void,
+        &mut theta_base as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn concat_qkv_rope_bwd(
+    rt: &mut CudaRuntime,
+    dq: CUdeviceptr,
+    dk: CUdeviceptr,
+    dv: CUdeviceptr,
+    dqkv: CUdeviceptr,
+    b: i32,
+    t: i32,
+    h: i32,
+    hd: i32,
+    pos_offset: i32,
+    theta_base: f32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("concat_qkv_rope_bwd_f32").unwrap();
+    let total = (b as u64) * (t as u64) * (h as u64) * ((hd / 2) as u64);
+    let mut dq = dq;
+    let mut dk = dk;
+    let mut dv = dv;
+    let mut dqkv = dqkv;
+    let mut b = b;
+    let mut t = t;
+    let mut h = h;
+    let mut hd = hd;
+    let mut pos_offset = pos_offset;
+    let mut theta_base = theta_base;
+    let mut params: [*mut c_void; 10] = [
+        &mut dq as *mut _ as *mut c_void,
+        &mut dk as *mut _ as *mut c_void,
+        &mut dv as *mut _ as *mut c_void,
+        &mut dqkv as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut t as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+        &mut hd as *mut _ as *mut c_void,
+        &mut pos_offset as *mut _ as *mut c_void,
+        &mut theta_base as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}

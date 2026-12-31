@@ -1,7 +1,9 @@
-from . import _core, checkpoint, data, io, jit, nn, optim, peft, quant, tokenizer
+from . import _core, checkpoint, data, io, jit, nn, optim, peft, quant, tokenizer, trainer
 from .io import load, load_state_dict, save, state_dict
+from .nn import create_llm
+from .trainer import Trainer
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 from .tensor import (
     Parameter,
     Tensor,
@@ -18,7 +20,11 @@ from .tensor import (
     qat_fake_quant,
     rmsnorm,
     rope,
+    split_gate_up,
+    split_qkv,
+    split_qkv_rope,
     swiglu,
+    swiglu_packed,
 )
 
 
@@ -123,6 +129,13 @@ __all__ = [
     "io",
     "data",
     "tokenizer",
+    "trainer",
+    "Trainer",
+    "create_llm",
+    "split_qkv",
+    "split_gate_up",
+    "split_qkv_rope",
+    "swiglu_packed",
     "layernorm",
     "save",
     "load",

@@ -232,6 +232,28 @@ lib.colure_layernorm_bwd.argtypes = [
 ]
 lib.colure_layernorm_bwd.restype = c_int
 
+lib.colure_split_3.argtypes = [c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int]
+lib.colure_split_3.restype = c_int
+lib.colure_concat_3.argtypes = [c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int]
+lib.colure_concat_3.restype = c_int
+lib.colure_split_2.argtypes = [c_ptr, c_ptr, c_ptr, c_int, c_int]
+lib.colure_split_2.restype = c_int
+lib.colure_concat_2.argtypes = [c_ptr, c_ptr, c_ptr, c_int, c_int]
+lib.colure_concat_2.restype = c_int
+
+lib.colure_swiglu_packed_fwd.argtypes = [c_ptr, c_ptr, c_int, c_int]
+lib.colure_swiglu_packed_fwd.restype = c_int
+lib.colure_swiglu_packed_bwd.argtypes = [c_ptr, c_ptr, c_ptr, c_int, c_int]
+lib.colure_swiglu_packed_bwd.restype = c_int
+lib.colure_split_qkv_rope.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_float
+]
+lib.colure_split_qkv_rope.restype = c_int
+lib.colure_concat_qkv_rope_bwd.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_float
+]
+lib.colure_concat_qkv_rope_bwd.restype = c_int
+
 
 def check(code: int, op: str = "") -> None:
     if code != 0:

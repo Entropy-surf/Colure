@@ -1632,3 +1632,198 @@ pub extern "C" fn colure_layernorm_bwd(
         ops::layernorm_bwd(&mut rt, dy, x, w, mean_in, rstd_in, dx, dw, db, n, d)
     })
 }
+
+#[no_mangle]
+pub extern "C" fn colure_split_3(
+    src: CUdeviceptr,
+    o0: CUdeviceptr,
+    o1: CUdeviceptr,
+    o2: CUdeviceptr,
+    n: c_int,
+    d: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::split_3_f32(src, o0, o1, o2, n as usize, d as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::split_3(&mut rt, src, o0, o1, o2, n, d)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_concat_3(
+    i0: CUdeviceptr,
+    i1: CUdeviceptr,
+    i2: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: c_int,
+    d: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::concat_3_f32(i0, i1, i2, dst, n as usize, d as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::concat_3(&mut rt, i0, i1, i2, dst, n, d)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_split_2(
+    src: CUdeviceptr,
+    o0: CUdeviceptr,
+    o1: CUdeviceptr,
+    n: c_int,
+    d: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::split_2_f32(src, o0, o1, n as usize, d as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::split_2(&mut rt, src, o0, o1, n, d)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_concat_2(
+    i0: CUdeviceptr,
+    i1: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: c_int,
+    d: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::concat_2_f32(i0, i1, dst, n as usize, d as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::concat_2(&mut rt, i0, i1, dst, n, d)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_swiglu_packed_fwd(
+    gu: CUdeviceptr,
+    out: CUdeviceptr,
+    n: c_int,
+    h: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::swiglu_packed_fwd(gu, out, n as usize, h as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::swiglu_packed_fwd(&mut rt, gu, out, n, h)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_swiglu_packed_bwd(
+    dout: CUdeviceptr,
+    gu: CUdeviceptr,
+    dgu: CUdeviceptr,
+    n: c_int,
+    h: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::swiglu_packed_bwd(dout, gu, dgu, n as usize, h as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::swiglu_packed_bwd(&mut rt, dout, gu, dgu, n, h)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_split_qkv_rope(
+    qkv: CUdeviceptr,
+    q: CUdeviceptr,
+    k: CUdeviceptr,
+    v: CUdeviceptr,
+    b: c_int,
+    t: c_int,
+    h: c_int,
+    hd: c_int,
+    pos_offset: c_int,
+    theta_base: f32,
+) -> c_int {
+    if is_cpu() {
+        cpu::split_qkv_rope(
+            qkv,
+            q,
+            k,
+            v,
+            b as usize,
+            t as usize,
+            h as usize,
+            hd as usize,
+            pos_offset as usize,
+            theta_base,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::split_qkv_rope(&mut rt, qkv, q, k, v, b, t, h, hd, pos_offset, theta_base)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_concat_qkv_rope_bwd(
+    dq: CUdeviceptr,
+    dk: CUdeviceptr,
+    dv: CUdeviceptr,
+    dqkv: CUdeviceptr,
+    b: c_int,
+    t: c_int,
+    h: c_int,
+    hd: c_int,
+    pos_offset: c_int,
+    theta_base: f32,
+) -> c_int {
+    if is_cpu() {
+        cpu::concat_qkv_rope_bwd(
+            dq,
+            dk,
+            dv,
+            dqkv,
+            b as usize,
+            t as usize,
+            h as usize,
+            hd as usize,
+            pos_offset as usize,
+            theta_base,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::concat_qkv_rope_bwd(
+            &mut rt, dq, dk, dv, dqkv, b, t, h, hd, pos_offset, theta_base,
+        )
+    })
+}

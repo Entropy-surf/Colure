@@ -696,3 +696,168 @@ def householder_deltanet(
                 betas._accum_grad(db)
         out._backward_fn = _bwd
     return out
+
+
+def split_qkv(qkv: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    """Splits fused QKV projection [..., 3*D] into (q, k, v) each [..., D] with single-kernel concat backward."""
+    total_d = qkv.shape[-1]
+    assert total_d % 3 == 0, f"split_qkv last dim ({total_d}) must be divisible by 3"
+    D = total_d // 3
+    N = qkv.numel // total_d
+    out_shape = qkv.shape[:-1] + (D,)
+    req = qkv.requires_grad and _GRAD_ENABLED
+
+    q = Tensor(out_shape, requires_grad=req, _parents=(qkv,) if req else ())
+    k = Tensor(out_shape, requires_grad=req, _parents=(qkv,) if req else ())
+    v = Tensor(out_shape, requires_grad=req, _parents=(qkv,) if req else ())
+    _core.check(_core.lib.colure_split_3(qkv.ptr, q.ptr, k.ptr, v.ptr, N, D), "split_qkv")
+
+    if req:
+        pending: list[Optional[Tensor]] = [None, None, None]
+
+        def _make_bwd(slot: int):
+            def _bwd(g: Tensor):
+                pending[slot] = g
+                if pending[0] is not None and pending[1] is not None and pending[2] is not None:
+                    dx = Tensor(qkv.shape)
+                    _core.check(
+                        _core.lib.colure_concat_3(
+                            pending[0].ptr, pending[1].ptr, pending[2].ptr, dx.ptr, N, D
+                        ),
+                        "concat_qkv_bwd",
+                    )
+                    pending[0] = pending[1] = pending[2] = None
+                    qkv._accum_grad(dx)
+            return _bwd
+
+        q._backward_fn = _make_bwd(0)
+        k._backward_fn = _make_bwd(1)
+        v._backward_fn = _make_bwd(2)
+
+    return q, k, v
+
+
+def split_gate_up(gu: Tensor) -> Tuple[Tensor, Tensor]:
+    """Splits fused Gate/Up projection [..., 2*H] into (gate, up) each [..., H] with single-kernel concat backward."""
+    total_h = gu.shape[-1]
+    assert total_h % 2 == 0, f"split_gate_up last dim ({total_h}) must be divisible by 2"
+    H = total_h // 2
+    N = gu.numel // total_h
+    out_shape = gu.shape[:-1] + (H,)
+    req = gu.requires_grad and _GRAD_ENABLED
+
+    gate = Tensor(out_shape, requires_grad=req, _parents=(gu,) if req else ())
+    up = Tensor(out_shape, requires_grad=req, _parents=(gu,) if req else ())
+    _core.check(_core.lib.colure_split_2(gu.ptr, gate.ptr, up.ptr, N, H), "split_gate_up")
+
+    if req:
+        pending: list[Optional[Tensor]] = [None, None]
+
+        def _make_bwd(slot: int):
+            def _bwd(g: Tensor):
+                pending[slot] = g
+                if pending[0] is not None and pending[1] is not None:
+                    dx = Tensor(gu.shape)
+                    _core.check(
+                        _core.lib.colure_concat_2(pending[0].ptr, pending[1].ptr, dx.ptr, N, H),
+                        "concat_gate_up_bwd",
+                    )
+                    pending[0] = pending[1] = None
+                    gu._accum_grad(dx)
+            return _bwd
+
+        gate._backward_fn = _make_bwd(0)
+        up._backward_fn = _make_bwd(1)
+
+    return gate, up
+
+
+def swiglu_packed(gu: Tensor) -> Tensor:
+    """Super-fused SwiGLU operating directly on packed [..., 2*H] gate/up projection with zero split/concat buffers."""
+    total_h = gu.shape[-1]
+    assert total_h % 2 == 0, f"swiglu_packed last dim ({total_h}) must be divisible by 2"
+    H = total_h // 2
+    N = gu.numel // total_h
+    out_shape = gu.shape[:-1] + (H,)
+    req = gu.requires_grad and _GRAD_ENABLED
+
+    out = Tensor(out_shape, requires_grad=req, _parents=(gu,) if req else ())
+    _core.check(_core.lib.colure_swiglu_packed_fwd(gu.ptr, out.ptr, N, H), "swiglu_packed_fwd")
+    if req:
+        gu_shape = gu.shape
+
+        def _bwd(dy: Tensor):
+            dgu = Tensor(gu_shape)
+            _core.check(
+                _core.lib.colure_swiglu_packed_bwd(dy.ptr, gu.ptr, dgu.ptr, N, H),
+                "swiglu_packed_bwd",
+            )
+            gu._accum_grad(dgu)
+
+        out._backward_fn = _bwd
+    return out
+
+
+def split_qkv_rope(
+    qkv: Tensor,
+    n_heads: int,
+    head_dim: int,
+    pos_offset: int = 0,
+    theta_base: float = 10000.0,
+    release_input: bool = False,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Super-fused QKV split + RoPE on [B, T, 3*H*hd] -> (q, k, v) each [B, T, H, hd] with fused inverse-RoPE concat backward."""
+    B, T, total_d = qkv.shape
+    assert total_d == 3 * n_heads * head_dim, (
+        f"split_qkv_rope expected last dim {3 * n_heads * head_dim}, got {total_d}"
+    )
+    assert head_dim % 2 == 0, f"split_qkv_rope head_dim ({head_dim}) must be even"
+    out_shape = (B, T, n_heads, head_dim)
+    req = qkv.requires_grad and _GRAD_ENABLED
+
+    q = Tensor(out_shape, requires_grad=req, _parents=(qkv,) if req else ())
+    k = Tensor(out_shape, requires_grad=req, _parents=(qkv,) if req else ())
+    v = Tensor(out_shape, requires_grad=req, _parents=(qkv,) if req else ())
+    _core.check(
+        _core.lib.colure_split_qkv_rope(
+            qkv.ptr, q.ptr, k.ptr, v.ptr, B, T, n_heads, head_dim, pos_offset, theta_base
+        ),
+        "split_qkv_rope",
+    )
+    qkv_shape = qkv.shape
+    if release_input:
+        qkv._buf.free()
+
+    if req:
+        pending: list[Optional[Tensor]] = [None, None, None]
+
+        def _make_bwd(slot: int):
+            def _bwd(g: Tensor):
+                pending[slot] = g
+                if pending[0] is not None and pending[1] is not None and pending[2] is not None:
+                    dx = Tensor(qkv_shape)
+                    _core.check(
+                        _core.lib.colure_concat_qkv_rope_bwd(
+                            pending[0].ptr,
+                            pending[1].ptr,
+                            pending[2].ptr,
+                            dx.ptr,
+                            B,
+                            T,
+                            n_heads,
+                            head_dim,
+                            pos_offset,
+                            theta_base,
+                        ),
+                        "concat_qkv_rope_bwd",
+                    )
+                    pending[0] = pending[1] = pending[2] = None
+                    qkv._accum_grad(dx)
+
+            return _bwd
+
+        q._backward_fn = _make_bwd(0)
+        k._backward_fn = _make_bwd(1)
+        v._backward_fn = _make_bwd(2)
+
+    return q, k, v

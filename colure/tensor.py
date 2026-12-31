@@ -400,6 +400,45 @@ def rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
     return out
 
 
+def layernorm(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None, eps: float = 1e-5) -> Tensor:
+    """Fused LayerNorm (CUDA + CPU) with full reverse-mode autograd."""
+    D = x.shape[-1]
+    N = x.numel // D
+    req = (x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)) and _GRAD_ENABLED
+    parents = [x, weight] + ([bias] if bias is not None else [])
+    out = Tensor(x.shape, requires_grad=req, _parents=tuple(parents) if req else ())
+    mean = Tensor((N,)) if req else None
+    rstd = Tensor((N,)) if req else None
+    _core.check(
+        _core.lib.colure_layernorm_fwd(
+            x.ptr, weight.ptr, bias.ptr if bias is not None else 0,
+            out.ptr, mean.ptr if mean is not None else 0, rstd.ptr if rstd is not None else 0,
+            N, D, eps,
+        ),
+        "layernorm_fwd",
+    )
+    if req:
+        def _bwd(dy):
+            dx = Tensor(x.shape)
+            if weight.requires_grad and weight.grad is None:
+                weight.grad = Tensor.zeros(weight.shape)
+            if bias is not None and bias.requires_grad and bias.grad is None:
+                bias.grad = Tensor.zeros(bias.shape)
+            _core.check(
+                _core.lib.colure_layernorm_bwd(
+                    dy.ptr, x.ptr, weight.ptr, mean.ptr, rstd.ptr, dx.ptr,
+                    weight.grad.ptr if weight.requires_grad else 0,
+                    bias.grad.ptr if (bias is not None and bias.requires_grad) else 0,
+                    N, D,
+                ),
+                "layernorm_bwd",
+            )
+            if x.requires_grad:
+                x._accum_grad(dx)
+        out._backward_fn = _bwd
+    return out
+
+
 def swiglu(gate: Tensor, up: Tensor) -> Tensor:
     assert gate.shape == up.shape
     req = (gate.requires_grad or up.requires_grad) and _GRAD_ENABLED

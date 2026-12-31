@@ -204,6 +204,16 @@ lib.colure_jit_fused_elem.argtypes = [
 ]
 lib.colure_jit_fused_elem.restype = c_int
 
+lib.colure_layernorm_fwd.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int, c_float
+]
+lib.colure_layernorm_fwd.restype = c_int
+
+lib.colure_layernorm_bwd.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int
+]
+lib.colure_layernorm_bwd.restype = c_int
+
 
 def check(code: int, op: str = "") -> None:
     if code != 0:

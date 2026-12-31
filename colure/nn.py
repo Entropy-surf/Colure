@@ -14,6 +14,7 @@ from .tensor import (
     flash_attention,
     fused_cross_entropy,
     householder_deltanet,
+    layernorm,
     linear,
     no_grad,
     permute_bthd_bhtd,
@@ -86,6 +87,17 @@ class RMSNorm(Module):
 
     def __call__(self, x: Tensor) -> Tensor:
         return rmsnorm(x, self.weight, self.eps)
+
+
+class LayerNorm(Module):
+    def __init__(self, dim: int, eps: float = 1e-5, bias: bool = True):
+        self.dim = dim
+        self.eps = eps
+        self.weight = Parameter(Tensor.ones((dim,)))
+        self.bias = Parameter(Tensor.zeros((dim,))) if bias else None
+
+    def __call__(self, x: Tensor) -> Tensor:
+        return layernorm(x, self.weight, self.bias, self.eps)
 
 
 class SwiGLU(Module):
@@ -302,11 +314,47 @@ class ColureLLM(Module):
         loss = fused_cross_entropy(logits, targets, inplace_grad=True)
         return logits, loss
 
+    @staticmethod
+    def _sample_next_token(
+        logits: np.ndarray,
+        history: List[int],
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        repetition_penalty: float = 1.0,
+    ) -> int:
+        logits = logits.astype(np.float64, copy=True)
+        if repetition_penalty != 1.0 and history:
+            for tok in set(history):
+                if 0 <= tok < logits.shape[0]:
+                    logits[tok] = logits[tok] / repetition_penalty if logits[tok] > 0 else logits[tok] * repetition_penalty
+        if temperature <= 0.0:
+            return int(np.argmax(logits))
+        logits = logits / float(temperature)
+        if top_k > 0 and top_k < logits.shape[0]:
+            kth = np.partition(logits, -top_k)[-top_k]
+            logits[logits < kth] = -np.inf
+        logits -= np.max(logits)
+        probs = np.exp(logits)
+        probs /= np.sum(probs)
+        if 0.0 < top_p < 1.0:
+            order = np.argsort(-probs)
+            cum = np.cumsum(probs[order])
+            keep = cum <= top_p
+            keep[0] = True
+            filtered = np.zeros_like(probs)
+            filtered[order[keep]] = probs[order[keep]]
+            probs = filtered / np.sum(filtered)
+        return int(np.random.choice(len(probs), p=probs))
+
     def generate(
         self,
         prompt_ids: List[int],
         max_new_tokens: int = 32,
         temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        repetition_penalty: float = 1.0,
         use_cache: bool = True,
     ) -> List[int]:
         tokens = list(prompt_ids)
@@ -314,19 +362,12 @@ class ColureLLM(Module):
             if use_cache and _core.get_device() == "cuda":
                 max_seq = len(tokens) + max_new_tokens + 1
                 caches = self.allocate_cache(batch_size=1, max_seq_len=max_seq)
-                # Step-by-step prefill for hybrid/deltanet cache consistency, then O(1) decode!
                 logits = None
                 for pos, tok in enumerate(tokens):
                     inp = Tensor.from_numpy(np.array([[tok]], dtype=np.int32))
                     logits = self.forward(inp, pos_offset=pos, caches=caches).numpy()[0, -1]
                 for step in range(max_new_tokens):
-                    if temperature <= 0.0:
-                        next_tok = int(np.argmax(logits))
-                    else:
-                        scaled = (logits - np.max(logits)) / temperature
-                        probs = np.exp(scaled)
-                        probs /= np.sum(probs)
-                        next_tok = int(np.random.choice(len(probs), p=probs))
+                    next_tok = self._sample_next_token(logits, tokens, temperature, top_k, top_p, repetition_penalty)
                     tokens.append(next_tok)
                     if step + 1 < max_new_tokens:
                         inp = Tensor.from_numpy(np.array([[next_tok]], dtype=np.int32))
@@ -336,13 +377,7 @@ class ColureLLM(Module):
             for _ in range(max_new_tokens):
                 inp = Tensor.from_numpy(np.array([tokens], dtype=np.int32))
                 logits = self.forward(inp).numpy()[0, -1]
-                if temperature <= 0.0:
-                    next_tok = int(np.argmax(logits))
-                else:
-                    scaled = (logits - np.max(logits)) / temperature
-                    probs = np.exp(scaled)
-                    probs /= np.sum(probs)
-                    next_tok = int(np.random.choice(len(probs), p=probs))
+                next_tok = self._sample_next_token(logits, tokens, temperature, top_k, top_p, repetition_penalty)
                 tokens.append(next_tok)
         return tokens
 

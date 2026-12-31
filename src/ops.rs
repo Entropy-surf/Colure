@@ -1804,3 +1804,82 @@ extern "C" __global__ void {name}({arg_decls}float* __restrict__ out, long long 
         &mut params,
     )
 }
+
+pub fn layernorm_fwd(
+    rt: &mut CudaRuntime,
+    x: CUdeviceptr,
+    w: CUdeviceptr,
+    b: CUdeviceptr,
+    y: CUdeviceptr,
+    mean_out: CUdeviceptr,
+    rstd_out: CUdeviceptr,
+    n: i32,
+    d: i32,
+    eps: f32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("layernorm_fwd_f32").unwrap();
+    let threads = (d.min(1024) as u32).next_power_of_two().clamp(32, 1024);
+    let mut x = x;
+    let mut w = w;
+    let mut b = b;
+    let mut y = y;
+    let mut mean_out = mean_out;
+    let mut rstd_out = rstd_out;
+    let mut n = n;
+    let mut d = d;
+    let mut eps = eps;
+    let mut params: [*mut c_void; 9] = [
+        &mut x as *mut _ as *mut c_void,
+        &mut w as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut y as *mut _ as *mut c_void,
+        &mut mean_out as *mut _ as *mut c_void,
+        &mut rstd_out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+        &mut eps as *mut _ as *mut c_void,
+    ];
+    rt.launch(func, (n as u32, 1, 1), (threads, 1, 1), 0, &mut params)
+}
+
+pub fn layernorm_bwd(
+    rt: &mut CudaRuntime,
+    dy: CUdeviceptr,
+    x: CUdeviceptr,
+    w: CUdeviceptr,
+    mean_in: CUdeviceptr,
+    rstd_in: CUdeviceptr,
+    dx: CUdeviceptr,
+    dw: CUdeviceptr,
+    db: CUdeviceptr,
+    n: i32,
+    d: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("layernorm_bwd_f32").unwrap();
+    let threads = (d.min(1024) as u32).next_power_of_two().clamp(32, 1024);
+    let mut dy = dy;
+    let mut x = x;
+    let mut w = w;
+    let mut mean_in = mean_in;
+    let mut rstd_in = rstd_in;
+    let mut dx = dx;
+    let mut dw = dw;
+    let mut db = db;
+    let mut n = n;
+    let mut d = d;
+    let mut params: [*mut c_void; 10] = [
+        &mut dy as *mut _ as *mut c_void,
+        &mut x as *mut _ as *mut c_void,
+        &mut w as *mut _ as *mut c_void,
+        &mut mean_in as *mut _ as *mut c_void,
+        &mut rstd_in as *mut _ as *mut c_void,
+        &mut dx as *mut _ as *mut c_void,
+        &mut dw as *mut _ as *mut c_void,
+        &mut db as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+    ];
+    rt.launch(func, (n as u32, 1, 1), (threads, 1, 1), 0, &mut params)
+}

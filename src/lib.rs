@@ -728,7 +728,17 @@ pub extern "C" fn colure_flash_attn_fwd(
     }
     if is_cpu() {
         cpu::flash_attn_fwd(
-            q, k, v, o, l, b as usize, t as usize, h as usize, d as usize, scale, causal != 0,
+            q,
+            k,
+            v,
+            o,
+            l,
+            b as usize,
+            t as usize,
+            h as usize,
+            d as usize,
+            scale,
+            causal != 0,
         );
         return 0;
     }
@@ -780,8 +790,21 @@ pub extern "C" fn colure_flash_attn_bwd(
     }
     if is_cpu() {
         cpu::flash_attn_bwd(
-            q, k, v, o, do_ptr, l, dq, dk, dv,
-            b as usize, t as usize, h as usize, d as usize, scale, causal != 0,
+            q,
+            k,
+            v,
+            o,
+            do_ptr,
+            l,
+            dq,
+            dk,
+            dv,
+            b as usize,
+            t as usize,
+            h as usize,
+            d as usize,
+            scale,
+            causal != 0,
         );
         return 0;
     }
@@ -812,7 +835,9 @@ pub extern "C" fn colure_fused_cross_entropy(
         return 0;
     }
     if is_cpu() {
-        cpu::fused_cross_entropy(logits, targets, losses, dlogits, n as usize, v as usize, grad_scale);
+        cpu::fused_cross_entropy(
+            logits, targets, losses, dlogits, n as usize, v as usize, grad_scale,
+        );
         return 0;
     }
     cuda_only!({
@@ -1055,8 +1080,20 @@ pub extern "C" fn colure_fused_adamw(
     }
     if is_cpu() {
         cpu::fused_adamw(
-            param, grad, m, v, n as usize, lr, beta1, beta2, eps, weight_decay,
-            inv_bc1, inv_bc2, grad_scale, zero_grad != 0,
+            param,
+            grad,
+            m,
+            v,
+            n as usize,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            inv_bc1,
+            inv_bc2,
+            grad_scale,
+            zero_grad != 0,
         );
         return 0;
     }
@@ -1224,7 +1261,15 @@ pub extern "C" fn colure_permute_bthd_bhtd(
         return 0;
     }
     if is_cpu() {
-        cpu::permute_bthd_bhtd(src, dst, b as usize, t as usize, h as usize, d as usize, inverse != 0);
+        cpu::permute_bthd_bhtd(
+            src,
+            dst,
+            b as usize,
+            t as usize,
+            h as usize,
+            d as usize,
+            inverse != 0,
+        );
         return 0;
     }
     cuda_only!({
@@ -1463,4 +1508,55 @@ pub extern "C" fn colure_jit_fused_elem(
         });
     }
     set_error("jit_fused_elem currently requires CUDA backend".to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn colure_layernorm_fwd(
+    x: CUdeviceptr,
+    w: CUdeviceptr,
+    b: CUdeviceptr,
+    y: CUdeviceptr,
+    mean_out: CUdeviceptr,
+    rstd_out: CUdeviceptr,
+    n: c_int,
+    d: c_int,
+    eps: f32,
+) -> c_int {
+    if is_cpu() {
+        cpu::layernorm_fwd(x, w, b, y, mean_out, rstd_out, n as usize, d as usize, eps);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::layernorm_fwd(&mut rt, x, w, b, y, mean_out, rstd_out, n, d, eps)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_layernorm_bwd(
+    dy: CUdeviceptr,
+    x: CUdeviceptr,
+    w: CUdeviceptr,
+    mean_in: CUdeviceptr,
+    rstd_in: CUdeviceptr,
+    dx: CUdeviceptr,
+    dw: CUdeviceptr,
+    db: CUdeviceptr,
+    n: c_int,
+    d: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::layernorm_bwd(
+            dy, x, w, mean_in, rstd_in, dx, dw, db, n as usize, d as usize,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::layernorm_bwd(&mut rt, dy, x, w, mean_in, rstd_in, dx, dw, db, n, d)
+    })
 }

@@ -1,4 +1,4 @@
-from . import _core, checkpoint, data, io, jit, nn, optim, peft, quant
+from . import _core, checkpoint, data, io, jit, nn, optim, peft, quant, tokenizer
 from .io import load, load_state_dict, save, state_dict
 from .tensor import (
     Parameter,
@@ -9,6 +9,7 @@ from .tensor import (
     fused_cross_entropy,
     householder_deltanet,
     is_grad_enabled,
+    layernorm,
     linear,
     no_grad,
     permute_bthd_bhtd,
@@ -90,6 +91,8 @@ __all__ = [
     "jit",
     "io",
     "data",
+    "tokenizer",
+    "layernorm",
     "save",
     "load",
     "state_dict",

@@ -1028,6 +1028,119 @@ pub fn fused_int8_gemm(
     });
 }
 
+pub fn layernorm_fwd(
+    x_p: u64,
+    w_p: u64,
+    b_p: u64,
+    y_p: u64,
+    mean_p: u64,
+    rstd_p: u64,
+    n: usize,
+    d: usize,
+    eps: f32,
+) {
+    let (xa, wa, ba, ya, ma, ra) = (
+        x_p as usize,
+        w_p as usize,
+        b_p as usize,
+        y_p as usize,
+        mean_p as usize,
+        rstd_p as usize,
+    );
+    parallel_for(n, |start, end| unsafe {
+        let (x, w, b, y, mean_o, rstd_o) = (
+            xa as *const f32,
+            wa as *const f32,
+            ba as *const f32,
+            ya as *mut f32,
+            ma as *mut f32,
+            ra as *mut f32,
+        );
+        for row in start..end {
+            let xr = x.add(row * d);
+            let yr = y.add(row * d);
+            let mut sum = 0.0f32;
+            for i in 0..d {
+                sum += *xr.add(i);
+            }
+            let mean = sum / (d as f32);
+            let mut var = 0.0f32;
+            for i in 0..d {
+                let diff = *xr.add(i) - mean;
+                var += diff * diff;
+            }
+            let rstd = 1.0f32 / (var / (d as f32) + eps).sqrt();
+            if !mean_o.is_null() {
+                *mean_o.add(row) = mean;
+            }
+            if !rstd_o.is_null() {
+                *rstd_o.add(row) = rstd;
+            }
+            for i in 0..d {
+                let mut val = (*xr.add(i) - mean) * rstd * *w.add(i);
+                if !b.is_null() {
+                    val += *b.add(i);
+                }
+                *yr.add(i) = val;
+            }
+        }
+    });
+}
+
+pub fn layernorm_bwd(
+    dy_p: u64,
+    x_p: u64,
+    w_p: u64,
+    mean_p: u64,
+    rstd_p: u64,
+    dx_p: u64,
+    dw_p: u64,
+    db_p: u64,
+    n: usize,
+    d: usize,
+) {
+    unsafe {
+        let (dy, x, w, mean_i, rstd_i, dx, dw, db) = (
+            dy_p as *const f32,
+            x_p as *const f32,
+            w_p as *const f32,
+            mean_p as *const f32,
+            rstd_p as *const f32,
+            dx_p as *mut f32,
+            dw_p as *mut f32,
+            db_p as *mut f32,
+        );
+        for row in 0..n {
+            let dyr = dy.add(row * d);
+            let xr = x.add(row * d);
+            let dxr = dx.add(row * d);
+            let mean = *mean_i.add(row);
+            let rstd = *rstd_i.add(row);
+            let mut sum1 = 0.0f32;
+            let mut sum2 = 0.0f32;
+            for i in 0..d {
+                let g = *dyr.add(i) * *w.add(i);
+                let xhat = (*xr.add(i) - mean) * rstd;
+                sum1 += g;
+                sum2 += g * xhat;
+            }
+            let m1 = sum1 / (d as f32);
+            let m2 = sum2 / (d as f32);
+            for i in 0..d {
+                let dyv = *dyr.add(i);
+                let xhat = (*xr.add(i) - mean) * rstd;
+                *dxr.add(i) = rstd * (dyv * *w.add(i) - m1 - xhat * m2);
+                if !dw.is_null() {
+                    *dw.add(i) += dyv * xhat;
+                }
+                if !db.is_null() {
+                    *db.add(i) += dyv;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

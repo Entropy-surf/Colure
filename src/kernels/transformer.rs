@@ -775,6 +775,107 @@ extern "C" __global__ void kv_cache_update_f32(
     k_cache[dst_idx] = k_new[idx];
     v_cache[dst_idx] = v_new[idx];
 }
+
+// ============================================================================
+// 9. Fused LayerNorm Forward & Backward (Warp-Shuffle Reduction)
+// ============================================================================
+extern "C" __global__ void layernorm_fwd_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    float* __restrict__ y,
+    float* __restrict__ mean_out,
+    float* __restrict__ rstd_out,
+    int N, int D, float eps
+) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+    __shared__ float smem[32];
+
+    const float* xr = x + (long long)row * D;
+    float* yr = y + (long long)row * D;
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) sum += xr[i];
+    sum = block_reduce_sum(sum, smem);
+    __shared__ float s_mean;
+    if (threadIdx.x == 0) {
+        s_mean = sum / (float)D;
+        if (mean_out) mean_out[row] = s_mean;
+    }
+    __syncthreads();
+    float mean = s_mean;
+
+    float var = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float diff = xr[i] - mean;
+        var += diff * diff;
+    }
+    var = block_reduce_sum(var, smem);
+    __shared__ float s_rstd;
+    if (threadIdx.x == 0) {
+        s_rstd = rsqrtf(var / (float)D + eps);
+        if (rstd_out) rstd_out[row] = s_rstd;
+    }
+    __syncthreads();
+    float rstd = s_rstd;
+
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float norm = (xr[i] - mean) * rstd;
+        float val = norm * w[i];
+        if (b) val += b[i];
+        yr[i] = val;
+    }
+}
+
+extern "C" __global__ void layernorm_bwd_f32(
+    const float* __restrict__ dy,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ mean_in,
+    const float* __restrict__ rstd_in,
+    float* __restrict__ dx,
+    float* __restrict__ dw,
+    float* __restrict__ db,
+    int N, int D
+) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+    __shared__ float smem[32];
+
+    const float* dyr = dy + (long long)row * D;
+    const float* xr  = x  + (long long)row * D;
+    float* dxr       = dx + (long long)row * D;
+    float mean = mean_in[row];
+    float rstd = rstd_in[row];
+
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float d = dyr[i] * w[i];
+        float xhat = (xr[i] - mean) * rstd;
+        sum1 += d;
+        sum2 += d * xhat;
+    }
+    sum1 = block_reduce_sum(sum1, smem);
+    __shared__ float s_sum1;
+    if (threadIdx.x == 0) s_sum1 = sum1 / (float)D;
+    __syncthreads();
+    sum2 = block_reduce_sum(sum2, smem);
+    __shared__ float s_sum2;
+    if (threadIdx.x == 0) s_sum2 = sum2 / (float)D;
+    __syncthreads();
+
+    float m1 = s_sum1;
+    float m2 = s_sum2;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float dyv = dyr[i];
+        float xhat = (xr[i] - mean) * rstd;
+        dxr[i] = rstd * (dyv * w[i] - m1 - xhat * m2);
+        if (dw) atomicAdd(&dw[i], dyv * xhat);
+        if (db) atomicAdd(&db[i], dyv);
+    }
+}
 "#;
 
 pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
@@ -794,4 +895,6 @@ pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
     "sum_rows_f32",
     "flash_attn_decode_f32",
     "kv_cache_update_f32",
+    "layernorm_fwd_f32",
+    "layernorm_bwd_f32",
 ];

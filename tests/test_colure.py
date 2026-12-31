@@ -482,6 +482,49 @@ def test_superset_jit_peft_io_conv_optim():
     print(f"  [PASS] {'data.loader_mlp_sgd_mse':<35s} end-to-end step verified")
 
 
+def test_layernorm_tokenizer_and_sampling():
+    # 1. Fused LayerNorm fwd + bwd parity vs PyTorch
+    np.random.seed(77)
+    x_np = np.random.randn(8, 32, 128).astype(np.float32)
+    w_np = np.random.randn(128).astype(np.float32)
+    b_np = np.random.randn(128).astype(np.float32)
+    dy_np = np.random.randn(8, 32, 128).astype(np.float32)
+
+    xc = colure.Tensor.from_numpy(x_np, requires_grad=True)
+    wc = colure.Parameter(colure.Tensor.from_numpy(w_np))
+    bc = colure.Parameter(colure.Tensor.from_numpy(b_np))
+    yc = colure.layernorm(xc, wc, bc, eps=1e-5)
+    yc.backward(colure.Tensor.from_numpy(dy_np))
+
+    xt = torch.tensor(x_np, device="cuda", requires_grad=True)
+    wt = torch.tensor(w_np, device="cuda", requires_grad=True)
+    bt = torch.tensor(b_np, device="cuda", requires_grad=True)
+    yt = F.layer_norm(xt, (128,), wt, bt, eps=1e-5)
+    yt.backward(torch.tensor(dy_np, device="cuda"))
+
+    assert_close(yc.numpy(), yt.detach().cpu().numpy(), atol=1e-4, name="layernorm.fwd")
+    assert_close(xc.grad.numpy(), xt.grad.cpu().numpy(), atol=1e-4, name="layernorm.bwd.dx")
+    assert_close(wc.grad.numpy(), wt.grad.cpu().numpy(), atol=5e-3, name="layernorm.bwd.dw")
+    assert_close(bc.grad.numpy(), bt.grad.cpu().numpy(), atol=5e-3, name="layernorm.bwd.db")
+
+    # 2. ByteTokenizer + BPETokenizer round-trip
+    sample_text = "Colure beats every ML framework in speed, VRAM, and compute load! Colure + Dark-Forest AI."
+    btok = colure.tokenizer.ByteTokenizer()
+    assert btok.decode(btok.encode(sample_text)) == sample_text
+    bpe = colure.tokenizer.BPETokenizer()
+    bpe.train(sample_text * 5, vocab_size=280)
+    ids = bpe.encode(sample_text)
+    assert len(ids) < len(sample_text.encode("utf-8"))
+    assert bpe.decode(ids) == sample_text
+    print(f"  [PASS] {'tokenizer.byte_&_bpe':<35s} {len(sample_text.encode())}B -> {len(ids)} BPE tokens (exact decode)")
+
+    # 3. Top-K / Top-P / Repetition Penalty sampling
+    model = colure.nn.ColureLLM(vocab_size=280, dim=64, n_layers=2, n_heads=2, arch="hybrid")
+    out_ids = model.generate(ids[:6], max_new_tokens=10, temperature=0.8, top_k=20, top_p=0.9, repetition_penalty=1.15)
+    assert len(out_ids) == 16
+    print(f"  [PASS] {'generate.topk_topp_reppenalty':<35s} generated {len(out_ids)} tokens cleanly")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -498,4 +541,5 @@ if __name__ == "__main__":
     test_portable_cpu_backend()
     test_kv_and_deltanet_cached_decode()
     test_superset_jit_peft_io_conv_optim()
+    test_layernorm_tokenizer_and_sampling()
     print("\nALL TESTS PASSED!")

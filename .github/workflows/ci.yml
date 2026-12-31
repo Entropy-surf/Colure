@@ -14,7 +14,7 @@ env:
 
 jobs:
   ci:
-    name: CI (Portable CPU Backend)
+    name: CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

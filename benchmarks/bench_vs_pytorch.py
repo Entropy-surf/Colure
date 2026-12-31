@@ -34,8 +34,14 @@ class TorchSwiGLU(nn.Module):
         return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
 
 
+def _torch_apply_rope(x, cos, sin):
+    half = x.shape[-1] // 2
+    x0, x1 = x[..., :half], x[..., half:]
+    return torch.cat((x0 * cos - x1 * sin, x0 * sin + x1 * cos), dim=-1)
+
+
 class TorchCausalAttn(nn.Module):
-    def __init__(self, dim, n_heads):
+    def __init__(self, dim, n_heads, max_seq=2048, theta=10000.0):
         super().__init__()
         self.n_heads = n_heads
         self.head_dim = dim // n_heads
@@ -43,12 +49,23 @@ class TorchCausalAttn(nn.Module):
         self.wk = nn.Linear(dim, dim, bias=False)
         self.wv = nn.Linear(dim, dim, bias=False)
         self.wo = nn.Linear(dim, dim, bias=False)
+        half = self.head_dim // 2
+        freqs = theta ** (-2.0 * torch.arange(0, half, dtype=torch.float32) / self.head_dim)
+        t = torch.arange(0, max_seq, dtype=torch.float32)
+        ang = torch.outer(t, freqs)
+        self.register_buffer("cos_cached", ang.cos().view(1, max_seq, 1, half), persistent=False)
+        self.register_buffer("sin_cached", ang.sin().view(1, max_seq, 1, half), persistent=False)
 
     def forward(self, x):
         B, T, D = x.shape
-        q = self.wq(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.wk(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        v = self.wv(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self.wq(x).view(B, T, self.n_heads, self.head_dim)
+        k = self.wk(x).view(B, T, self.n_heads, self.head_dim)
+        v = self.wv(x).view(B, T, self.n_heads, self.head_dim)
+        cos = self.cos_cached[:, :T]
+        sin = self.sin_cached[:, :T]
+        q = _torch_apply_rope(q, cos, sin).transpose(1, 2)
+        k = _torch_apply_rope(k, cos, sin).transpose(1, 2)
+        v = v.transpose(1, 2)
         out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         return self.wo(out.transpose(1, 2).contiguous().view(B, T, D))
 
@@ -224,7 +241,7 @@ def bench_llm_training():
     xt = torch.tensor(x_np, device="cuda", dtype=torch.long)
     yt = torch.tensor(y_np, device="cuda", dtype=torch.long)
 
-    for _ in range(3):
+    for _ in range(5):
         pt_opt.zero_grad(set_to_none=True)
         _, loss = pt_model(xt, yt)
         loss.backward()
@@ -232,13 +249,13 @@ def bench_llm_training():
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
-    for _ in range(10):
+    for _ in range(15):
         pt_opt.zero_grad(set_to_none=True)
         _, loss = pt_model(xt, yt)
         loss.backward()
         pt_opt.step()
     torch.cuda.synchronize()
-    pt_ms = (time.perf_counter() - t0) * 1000 / 10
+    pt_ms = (time.perf_counter() - t0) * 1000 / 15
     pt_vram = torch.cuda.max_memory_allocated() / 1e6
     pt_params = sum(p.numel() for p in pt_model.parameters())
     del pt_model, pt_opt, xt, yt
@@ -252,19 +269,19 @@ def bench_llm_training():
     xc = colure.Tensor.from_numpy(x_np)
     yc = colure.Tensor.from_numpy(y_np)
 
-    for _ in range(3):
+    for _ in range(5):
         _, loss = co_model(xc, yc)
         loss.backward()
         co_opt.step(zero_grad=True)
     colure.cuda.synchronize()
     colure.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
-    for _ in range(10):
+    for _ in range(15):
         _, loss = co_model(xc, yc)
         loss.backward()
         co_opt.step(zero_grad=True)
     colure.cuda.synchronize()
-    co_ms = (time.perf_counter() - t0) * 1000 / 10
+    co_ms = (time.perf_counter() - t0) * 1000 / 15
     co_vram = colure.cuda.max_memory_allocated() / 1e6
 
     # Colure (Activation Checkpointing)
@@ -273,19 +290,19 @@ def bench_llm_training():
     colure.cuda.reset_peak_memory_stats()
     co_ckpt = colure.nn.ColureLLM(vocab_size, dim, n_layers, n_heads, ffn_dim, use_checkpoint=True)
     co_ckpt_opt = colure.optim.AdamW(co_ckpt.parameters(), lr=3e-4)
-    for _ in range(3):
+    for _ in range(5):
         _, loss = co_ckpt(xc, yc)
         loss.backward()
         co_ckpt_opt.step(zero_grad=True)
     colure.cuda.synchronize()
     colure.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
-    for _ in range(10):
+    for _ in range(15):
         _, loss = co_ckpt(xc, yc)
         loss.backward()
         co_ckpt_opt.step(zero_grad=True)
     colure.cuda.synchronize()
-    ckpt_ms = (time.perf_counter() - t0) * 1000 / 10
+    ckpt_ms = (time.perf_counter() - t0) * 1000 / 15
     ckpt_vram = colure.cuda.max_memory_allocated() / 1e6
 
     print(f"  Model: {pt_params/1e6:.1f}M params | Batch={B}x{T} ({tokens_per_step} tok/step)")

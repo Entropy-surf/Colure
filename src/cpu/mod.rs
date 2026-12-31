@@ -277,8 +277,9 @@ pub fn swiglu_bwd(dout_p: u64, gate_p: u64, up_p: u64, dg_p: u64, du_p: u64, n: 
     });
 }
 
-pub fn rope_inplace(
-    x_p: u64,
+pub fn rope(
+    x_in_p: u64,
+    x_out_p: u64,
     b: usize,
     t: usize,
     h: usize,
@@ -288,9 +289,11 @@ pub fn rope_inplace(
     is_backward: bool,
 ) {
     let half = d / 2;
-    let xa = x_p as usize;
+    let xa = x_in_p as usize;
+    let oa = x_out_p as usize;
     parallel_for(b * t, |start, end| unsafe {
-        let x = xa as *mut f32;
+        let x_in = xa as *const f32;
+        let x_out = oa as *mut f32;
         for bt in start..end {
             let ti = bt % t;
             let pos = (ti as i32 + pos_offset) as f32;
@@ -303,10 +306,10 @@ pub fn rope_inplace(
                     if is_backward {
                         s = -s;
                     }
-                    let x0 = *x.add(base + di);
-                    let x1 = *x.add(base + di + half);
-                    *x.add(base + di) = x0 * c - x1 * s;
-                    *x.add(base + di + half) = x0 * s + x1 * c;
+                    let x0 = *x_in.add(base + di);
+                    let x1 = *x_in.add(base + di + half);
+                    *x_out.add(base + di) = x0 * c - x1 * s;
+                    *x_out.add(base + di + half) = x0 * s + x1 * c;
                 }
             }
         }

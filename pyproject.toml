@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colure"
+version = "0.8.0"
+description = "Colure: Ultra-fast, low-VRAM, multi-backend (CUDA + Multi-Core CPU + WGSL) AI framework — Pure-AI successor to Dark-Forest"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = ["numpy"]
+
+[project.scripts]
+colure = "colure.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["colure*"]
+
+[tool.setuptools.package-data]
+colure = ["*.dll", "*.so", "*.dylib"]

@@ -625,8 +625,9 @@ pub extern "C" fn colure_rmsnorm_bwd(
 }
 
 #[no_mangle]
-pub extern "C" fn colure_rope_inplace(
-    x: CUdeviceptr,
+pub extern "C" fn colure_rope(
+    x_in: CUdeviceptr,
+    x_out: CUdeviceptr,
     b: c_int,
     t: c_int,
     h: c_int,
@@ -636,8 +637,9 @@ pub extern "C" fn colure_rope_inplace(
     is_backward: c_int,
 ) -> c_int {
     if is_cpu() {
-        cpu::rope_inplace(
-            x,
+        cpu::rope(
+            x_in,
+            x_out,
             b as usize,
             t as usize,
             h as usize,
@@ -652,8 +654,33 @@ pub extern "C" fn colure_rope_inplace(
         let rt_lock = get_runtime()?;
         let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
         rt.ensure_current()?;
-        ops::rope_inplace(&mut rt, x, b, t, h, d, pos_offset, theta_base, is_backward)
+        ops::rope(
+            &mut rt,
+            x_in,
+            x_out,
+            b,
+            t,
+            h,
+            d,
+            pos_offset,
+            theta_base,
+            is_backward,
+        )
     })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_rope_inplace(
+    x: CUdeviceptr,
+    b: c_int,
+    t: c_int,
+    h: c_int,
+    d: c_int,
+    pos_offset: c_int,
+    theta_base: f32,
+    is_backward: c_int,
+) -> c_int {
+    colure_rope(x, x, b, t, h, d, pos_offset, theta_base, is_backward)
 }
 
 #[no_mangle]
@@ -1078,25 +1105,6 @@ pub extern "C" fn colure_fused_adamw(
         );
         return 0;
     }
-    if is_cpu() {
-        cpu::fused_adamw(
-            param,
-            grad,
-            m,
-            v,
-            n as usize,
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            inv_bc1,
-            inv_bc2,
-            grad_scale,
-            zero_grad != 0,
-        );
-        return 0;
-    }
     cuda_only!({
         let rt_lock = get_runtime()?;
         let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
@@ -1118,6 +1126,70 @@ pub extern "C" fn colure_fused_adamw(
             grad_scale,
             zero_grad,
         )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_fused_adamw_multi(
+    count: c_int,
+    params_ptr: *const CUdeviceptr,
+    grads_ptr: *const CUdeviceptr,
+    ms_ptr: *const CUdeviceptr,
+    vs_ptr: *const CUdeviceptr,
+    numels_ptr: *const i64,
+    wds_ptr: *const f32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    grad_scale: f32,
+    zero_grad: c_int,
+) -> c_int {
+    let n_tensors = count.max(0) as usize;
+    if n_tensors == 0 {
+        return 0;
+    }
+    let params = unsafe { std::slice::from_raw_parts(params_ptr, n_tensors) };
+    let grads = unsafe { std::slice::from_raw_parts(grads_ptr, n_tensors) };
+    let ms = unsafe { std::slice::from_raw_parts(ms_ptr, n_tensors) };
+    let vs = unsafe { std::slice::from_raw_parts(vs_ptr, n_tensors) };
+    let numels = unsafe { std::slice::from_raw_parts(numels_ptr, n_tensors) };
+    let wds = unsafe { std::slice::from_raw_parts(wds_ptr, n_tensors) };
+
+    if is_cpu() {
+        for i in 0..n_tensors {
+            cpu::fused_adamw(
+                params[i],
+                grads[i],
+                ms[i],
+                vs[i],
+                numels[i] as usize,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                wds[i],
+                inv_bc1,
+                inv_bc2,
+                grad_scale,
+                zero_grad != 0,
+            );
+        }
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        for i in 0..n_tensors {
+            ops::fused_adamw(
+                &mut rt, params[i], grads[i], ms[i], vs[i], numels[i], lr, beta1, beta2, eps,
+                wds[i], inv_bc1, inv_bc2, grad_scale, zero_grad,
+            )?;
+        }
+        Ok(())
     })
 }
 

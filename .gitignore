@@ -6,3 +6,7 @@ __pycache__/
 *.colure
 *.npz
 .DS_Store
+dist/
+build/
+*.egg-info/
+colure/colure_core.dll

@@ -1,5 +1,7 @@
 from . import _core, checkpoint, data, io, jit, nn, optim, peft, quant, tokenizer
 from .io import load, load_state_dict, save, state_dict
+
+__version__ = "0.8.0"
 from .tensor import (
     Parameter,
     Tensor,

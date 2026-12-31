@@ -33,18 +33,34 @@ class AdamW:
         inv_bc2 = 1.0 / (1.0 - self.beta2 ** self.step_num)
         zg = 1 if zero_grad else 0
 
-        for p, m, v in zip(self.params, self.m, self.v):
-            if p.grad is None:
-                continue
-            wd = self.weight_decay if p.ndim >= 2 else 0.0
-            _core.check(
-                _core.lib.colure_fused_adamw(
-                    p.ptr, p.grad.ptr, m.ptr, v.ptr, p.numel,
-                    self.lr, self.beta1, self.beta2, self.eps, wd,
-                    inv_bc1, inv_bc2, grad_scale, zg,
-                ),
-                "fused_adamw",
-            )
+        active = [
+            (p, m, v)
+            for p, m, v in zip(self.params, self.m, self.v)
+            if p.grad is not None
+        ]
+        if not active:
+            return
+
+        n = len(active)
+        c_ptr = _core.c_ptr
+        c_int64 = _core.c_int64
+        c_float = _core.c_float
+
+        p_arr = (c_ptr * n)(*[p.ptr for p, _, _ in active])
+        g_arr = (c_ptr * n)(*[p.grad.ptr for p, _, _ in active])
+        m_arr = (c_ptr * n)(*[m.ptr for _, m, _ in active])
+        v_arr = (c_ptr * n)(*[v.ptr for _, _, v in active])
+        n_arr = (c_int64 * n)(*[p.numel for p, _, _ in active])
+        w_arr = (c_float * n)(*[self.weight_decay if p.ndim >= 2 else 0.0 for p, _, _ in active])
+
+        _core.check(
+            _core.lib.colure_fused_adamw_multi(
+                n, p_arr, g_arr, m_arr, v_arr, n_arr, w_arr,
+                self.lr, self.beta1, self.beta2, self.eps,
+                inv_bc1, inv_bc2, grad_scale, zg,
+            ),
+            "fused_adamw_multi",
+        )
 
     def zero_grad(self) -> None:
         for p in self.params:

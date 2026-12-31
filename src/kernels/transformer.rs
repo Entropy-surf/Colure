@@ -185,11 +185,12 @@ extern "C" __global__ void rmsnorm_bwd_f32(
 }
 
 // ============================================================================
-// 2. Fused In-Place RoPE (Rotary Position Embeddings) Forward & Backward
+// 2. Fused RoPE (Rotary Position Embeddings) Forward & Backward (in-place OR out-of-place!)
 // Layout: [B, T, H, D]
 // ============================================================================
 extern "C" __global__ void rope_f32(
-    float* __restrict__ x,
+    const float* x_in,
+    float* x_out,
     int B, int T, int H, int D,
     int pos_offset,
     float theta_base,
@@ -215,10 +216,10 @@ extern "C" __global__ void rope_f32(
     if (is_backward) s = -s;
 
     long long base = (((long long)b * T + t) * H + h) * D;
-    float x0 = x[base + d];
-    float x1 = x[base + d + half_d];
-    x[base + d]          = x0 * c - x1 * s;
-    x[base + d + half_d] = x0 * s + x1 * c;
+    float x0 = x_in[base + d];
+    float x1 = x_in[base + d + half_d];
+    x_out[base + d]          = x0 * c - x1 * s;
+    x_out[base + d + half_d] = x0 * s + x1 * c;
 }
 
 // ============================================================================
@@ -876,6 +877,97 @@ extern "C" __global__ void layernorm_bwd_f32(
         if (db) atomicAdd(&db[i], dyv);
     }
 }
+
+// ============================================================================
+// 10. Tensor-Core Recomputing FlashAttention Softmax Kernels (T <= 512)
+// ============================================================================
+extern "C" __global__ void causal_softmax_inplace_f32(
+    float* __restrict__ S,
+    float* __restrict__ L_out,
+    int BH, int T, int causal
+) {
+    int q = blockIdx.x;
+    int bh = blockIdx.y;
+    if (q >= T || bh >= BH) return;
+    __shared__ float smem[32];
+    __shared__ float s_max;
+    __shared__ float s_inv_sum;
+
+    float* row = S + ((long long)bh * T + q) * T;
+    int k_end = causal ? (q + 1) : T;
+
+    float max_v = -1e38f;
+    for (int k = threadIdx.x; k < k_end; k += blockDim.x) {
+        max_v = fmaxf(max_v, row[k]);
+    }
+    max_v = block_reduce_max(max_v, smem);
+    if (threadIdx.x == 0) s_max = max_v;
+    __syncthreads();
+    max_v = s_max;
+
+    float sum_exp = 0.0f;
+    for (int k = threadIdx.x; k < k_end; k += blockDim.x) {
+        float p = __expf(row[k] - max_v);
+        row[k] = p;
+        sum_exp += p;
+    }
+    for (int k = k_end + threadIdx.x; k < T; k += blockDim.x) {
+        row[k] = 0.0f;
+    }
+    sum_exp = block_reduce_sum(sum_exp, smem);
+    if (threadIdx.x == 0) {
+        s_inv_sum = 1.0f / (sum_exp + 1e-12f);
+        if (L_out != nullptr) {
+            L_out[(long long)bh * T + q] = max_v + logf(sum_exp + 1e-12f);
+        }
+    }
+    __syncthreads();
+    float inv_sum = s_inv_sum;
+
+    for (int k = threadIdx.x; k < k_end; k += blockDim.x) {
+        row[k] *= inv_sum;
+    }
+}
+
+extern "C" __global__ void causal_softmax_bwd_f32(
+    float* __restrict__ S_to_P,
+    float* __restrict__ dP_to_dS,
+    const float* __restrict__ L_in,
+    int BH, int T, float scale, int causal
+) {
+    int q = blockIdx.x;
+    int bh = blockIdx.y;
+    if (q >= T || bh >= BH) return;
+    __shared__ float smem[32];
+    __shared__ float s_Di;
+
+    long long row_off = ((long long)bh * T + q) * T;
+    float* s_row = S_to_P + row_off;
+    float* dp_row = dP_to_dS + row_off;
+    float lse = L_in[(long long)bh * T + q];
+    int k_end = causal ? (q + 1) : T;
+
+    float di = 0.0f;
+    for (int k = threadIdx.x; k < k_end; k += blockDim.x) {
+        float p = __expf(s_row[k] - lse);
+        s_row[k] = p;
+        di += p * dp_row[k];
+    }
+    for (int k = k_end + threadIdx.x; k < T; k += blockDim.x) {
+        s_row[k] = 0.0f;
+    }
+    di = block_reduce_sum(di, smem);
+    if (threadIdx.x == 0) s_Di = di;
+    __syncthreads();
+    float Di = s_Di;
+
+    for (int k = threadIdx.x; k < k_end; k += blockDim.x) {
+        dp_row[k] = s_row[k] * (dp_row[k] - Di) * scale;
+    }
+    for (int k = k_end + threadIdx.x; k < T; k += blockDim.x) {
+        dp_row[k] = 0.0f;
+    }
+}
 "#;
 
 pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
@@ -897,4 +989,6 @@ pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
     "kv_cache_update_f32",
     "layernorm_fwd_f32",
     "layernorm_bwd_f32",
+    "causal_softmax_inplace_f32",
+    "causal_softmax_bwd_f32",
 ];

@@ -8,8 +8,14 @@ import colure
 
 def _cmd_info() -> None:
     info = colure.cuda.device_info()
-    print(f"Colure {getattr(colure, '__version__', '1.2.0')}")
+    avail = ["cpu"]
+    if colure._core.lib.colure_has_cuda():
+        avail.insert(0, "cuda")
+    if colure._core.lib.colure_has_wgpu():
+        avail.insert(1 if "cuda" in avail else 0, "wgpu")
+    print(f"Colure {getattr(colure, '__version__', '1.3.0')}")
     print(f"  Active backend: {colure.get_device()}")
+    print(f"  Available:      {', '.join(avail)}")
     print(f"  Device:         {info['name']}")
     print(f"  CC:             {info['compute_capability'][0]}.{info['compute_capability'][1]}")
     print(f"  SMs / Threads:  {info['sm_count']}")

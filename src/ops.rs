@@ -1845,7 +1845,20 @@ pub fn householder_deltanet_wy_fwd(
         );
     }
 
-    // 3. Tensor-Core Strided Batched GEMM: QK = Qh[C, D] @ Kh[C, D]^T
+    // 3. FP16 Tensor-Core Strided Batched GEMM: QK = Qh[C, D] @ Kh[C, D]^T
+    let cd_elems = total_chunks * (c as usize) * (d as usize);
+    let cc_elems = total_chunks * (c as usize) * (c as usize);
+    let dd_elems = total_chunks * (d as usize) * (d as usize);
+    let f16_scratch_bytes = cd_elems.max(cc_elems).max(dd_elems) * 2;
+    let tmp_a_f16 = rt.allocator.alloc(f16_scratch_bytes)?;
+    let tmp_b_f16 = rt.allocator.alloc(f16_scratch_bytes)?;
+
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, kh_buf, tmp_a_f16, cd_elems as i64);
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, qh_buf, tmp_b_f16, cd_elems as i64);
+    }
     if res.is_ok() {
         res = check_cublas(
             unsafe {
@@ -1857,12 +1870,12 @@ pub fn householder_deltanet_wy_fwd(
                     c,
                     d,
                     &one as *const f32 as *const c_void,
-                    kh_buf as *const c_void,
-                    CUDA_R_32F,
+                    tmp_a_f16 as *const c_void,
+                    CUDA_R_16F,
                     d,
                     (c * d) as i64,
-                    qh_buf as *const c_void,
-                    CUDA_R_32F,
+                    tmp_b_f16 as *const c_void,
+                    CUDA_R_16F,
                     d,
                     (c * d) as i64,
                     &zero as *const f32 as *const c_void,
@@ -1871,7 +1884,7 @@ pub fn householder_deltanet_wy_fwd(
                     c,
                     (c * c) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
@@ -1899,38 +1912,12 @@ pub fn householder_deltanet_wy_fwd(
         );
     }
 
-    // 5. Tensor-Core Strided Batched GEMM: U = T[C, C] @ Bv[C, D] and Wkey = T[C, C] @ Bk[C, D]
+    // 5. FP16 Tensor-Core Strided Batched GEMM: U = T[C, C] @ Bv[C, D] and Wkey = T[C, C] @ Bk[C, D]
     if res.is_ok() {
-        res = check_cublas(
-            unsafe {
-                cublasGemmStridedBatchedEx(
-                    rt.cublas,
-                    CUBLAS_OP_N,
-                    CUBLAS_OP_N,
-                    d,
-                    c,
-                    c,
-                    &one as *const f32 as *const c_void,
-                    bv_buf as *const c_void,
-                    CUDA_R_32F,
-                    d,
-                    (c * d) as i64,
-                    tmat_buf as *const c_void,
-                    CUDA_R_32F,
-                    c,
-                    (c * c) as i64,
-                    &zero as *const f32 as *const c_void,
-                    u_buf as *mut c_void,
-                    CUDA_R_32F,
-                    d,
-                    (c * d) as i64,
-                    total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-                )
-            },
-            "wy_u_gemm",
-        );
+        res = cast_f32_to_f16(rt, tmat_buf, tmp_a_f16, cc_elems as i64);
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, bv_buf, tmp_b_f16, cd_elems as i64);
     }
     if res.is_ok() {
         res = check_cublas(
@@ -1943,12 +1930,47 @@ pub fn householder_deltanet_wy_fwd(
                     c,
                     c,
                     &one as *const f32 as *const c_void,
-                    bk_buf as *const c_void,
+                    tmp_b_f16 as *const c_void,
+                    CUDA_R_16F,
+                    d,
+                    (c * d) as i64,
+                    tmp_a_f16 as *const c_void,
+                    CUDA_R_16F,
+                    c,
+                    (c * c) as i64,
+                    &zero as *const f32 as *const c_void,
+                    u_buf as *mut c_void,
                     CUDA_R_32F,
                     d,
                     (c * d) as i64,
-                    tmat_buf as *const c_void,
-                    CUDA_R_32F,
+                    total_chunks as i32,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                )
+            },
+            "wy_u_gemm",
+        );
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, bk_buf, tmp_b_f16, cd_elems as i64);
+    }
+    if res.is_ok() {
+        res = check_cublas(
+            unsafe {
+                cublasGemmStridedBatchedEx(
+                    rt.cublas,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    d,
+                    c,
+                    c,
+                    &one as *const f32 as *const c_void,
+                    tmp_b_f16 as *const c_void,
+                    CUDA_R_16F,
+                    d,
+                    (c * d) as i64,
+                    tmp_a_f16 as *const c_void,
+                    CUDA_R_16F,
                     c,
                     (c * c) as i64,
                     &zero as *const f32 as *const c_void,
@@ -1957,7 +1979,7 @@ pub fn householder_deltanet_wy_fwd(
                     d,
                     (c * d) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
@@ -2089,7 +2111,13 @@ pub fn householder_deltanet_wy_fwd(
     }
     rt.allocator.free(m_cur);
 
-    // 7. Tensor-Core Strided Batched GEMM: O_padded = Q_scaled @ M_states + Aqk @ W
+    // 7. FP16 Tensor-Core Strided Batched GEMM: O_padded = Q_scaled @ M_states + Aqk @ W
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, m_states, tmp_a_f16, dd_elems as i64);
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, q_scaled, tmp_b_f16, cd_elems as i64);
+    }
     if res.is_ok() {
         res = check_cublas(
             unsafe {
@@ -2101,12 +2129,12 @@ pub fn householder_deltanet_wy_fwd(
                     c,
                     d,
                     &one as *const f32 as *const c_void,
-                    m_states as *const c_void,
-                    CUDA_R_32F,
+                    tmp_a_f16 as *const c_void,
+                    CUDA_R_16F,
                     d,
                     (d * d) as i64,
-                    q_scaled as *const c_void,
-                    CUDA_R_32F,
+                    tmp_b_f16 as *const c_void,
+                    CUDA_R_16F,
                     d,
                     (c * d) as i64,
                     &zero as *const f32 as *const c_void,
@@ -2115,12 +2143,18 @@ pub fn householder_deltanet_wy_fwd(
                     d,
                     (c * d) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_inter_chunk_gemm",
         );
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, w_buf, tmp_a_f16, cd_elems as i64);
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, aqk_buf, tmp_b_f16, cc_elems as i64);
     }
     if res.is_ok() {
         res = check_cublas(
@@ -2133,12 +2167,12 @@ pub fn householder_deltanet_wy_fwd(
                     c,
                     c,
                     &one as *const f32 as *const c_void,
-                    w_buf as *const c_void,
-                    CUDA_R_32F,
+                    tmp_a_f16 as *const c_void,
+                    CUDA_R_16F,
                     d,
                     (c * d) as i64,
-                    aqk_buf as *const c_void,
-                    CUDA_R_32F,
+                    tmp_b_f16 as *const c_void,
+                    CUDA_R_16F,
                     c,
                     (c * c) as i64,
                     &one as *const f32 as *const c_void,
@@ -2147,13 +2181,15 @@ pub fn householder_deltanet_wy_fwd(
                     d,
                     (c * d) as i64,
                     total_chunks as i32,
-                    CUBLAS_COMPUTE_32F_FAST_TF32,
+                    CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                 )
             },
             "wy_intra_chunk_gemm",
         );
     }
+    rt.allocator.free(tmp_a_f16);
+    rt.allocator.free(tmp_b_f16);
 
     // 8. Unpack O_padded -> Out [BH, T, D]
     if res.is_ok() {

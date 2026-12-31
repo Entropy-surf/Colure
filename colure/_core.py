@@ -317,6 +317,8 @@ lib.colure_gemm_fp16.argtypes = [
     c_ptr, c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_float, c_float, c_int
 ]
 lib.colure_gemm_fp16.restype = c_int
+lib.colure_has_wgpu.argtypes = []
+lib.colure_has_wgpu.restype = c_int
 
 
 def check(code: int, op: str = "") -> None:
@@ -377,16 +379,28 @@ def reset_peak_memory_stats() -> None:
 def set_device(device: str) -> str:
     dev = device.lower()
     if dev == "auto":
-        mode = 0 if lib.colure_has_cuda() else 1
+        if lib.colure_has_cuda():
+            mode = 0
+        elif lib.colure_has_wgpu():
+            mode = 2
+        else:
+            mode = 1
     elif dev == "cuda":
         mode = 0
     elif dev == "cpu":
         mode = 1
+    elif dev == "wgpu":
+        mode = 2
     else:
-        raise ValueError(f"Unknown device '{device}' (expected 'cuda', 'cpu', or 'auto')")
+        raise ValueError(f"Unknown device '{device}' (expected 'cuda', 'wgpu', 'cpu', or 'auto')")
     check(lib.colure_set_backend(mode), "set_device")
     return get_device()
 
 
 def get_device() -> str:
-    return "cpu" if lib.colure_get_backend() == 1 else "cuda"
+    mode = lib.colure_get_backend()
+    if mode == 2:
+        return "wgpu"
+    if mode == 1:
+        return "cpu"
+    return "cuda"

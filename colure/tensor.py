@@ -149,8 +149,14 @@ class Tensor:
         return cls.from_numpy(arr, requires_grad=requires_grad)
 
     def numpy(self) -> np.ndarray:
+        if self.dtype == "bfloat16":
+            raw = np.empty(self.shape, dtype=np.uint16)
+            if self.nbytes > 0:
+                _core.check(_core.lib.colure_dtoh(raw.ctypes.data, self.ptr, self.nbytes), "dtoh")
+            return (raw.astype(np.uint32) << 16).view(np.float32)
         np_dtype = {
             "float32": np.float32,
+            "float16": np.float16,
             "int32": np.int32,
             "int8": np.int8,
             "uint32": np.uint32,
@@ -158,6 +164,55 @@ class Tensor:
         out = np.empty(self.shape, dtype=np_dtype)
         if self.nbytes > 0:
             _core.check(_core.lib.colure_dtoh(out.ctypes.data, self.ptr, self.nbytes), "dtoh")
+        return out
+
+    def to_bf16(self) -> "Tensor":
+        if self.dtype == "bfloat16":
+            return self
+        assert self.dtype == "float32", f"to_bf16 expects float32, got {self.dtype}"
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor(self.shape, dtype="bfloat16", requires_grad=req, _parents=(self,) if req else ())
+        _core.check(_core.lib.colure_cast_f32_to_bf16(self.ptr, out.ptr, self.numel), "to_bf16")
+        if req:
+            def _bwd(g):
+                dx = Tensor(self.shape, dtype="float32")
+                _core.check(_core.lib.colure_cast_bf16_to_f32(g.ptr, dx.ptr, self.numel), "to_bf16_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    def to_fp16(self) -> "Tensor":
+        if self.dtype == "float16":
+            return self
+        assert self.dtype == "float32", f"to_fp16 expects float32, got {self.dtype}"
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor(self.shape, dtype="float16", requires_grad=req, _parents=(self,) if req else ())
+        _core.check(_core.lib.colure_cast_f32_to_f16(self.ptr, out.ptr, self.numel), "to_fp16")
+        if req:
+            def _bwd(g):
+                dx = Tensor(self.shape, dtype="float32")
+                _core.check(_core.lib.colure_cast_f16_to_f32(g.ptr, dx.ptr, self.numel), "to_fp16_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    def to_fp32(self) -> "Tensor":
+        if self.dtype == "float32":
+            return self
+        assert self.dtype in ("bfloat16", "float16"), f"to_fp32 unsupported dtype {self.dtype}"
+        is_bf16 = self.dtype == "bfloat16"
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor(self.shape, dtype="float32", requires_grad=req, _parents=(self,) if req else ())
+        fn = _core.lib.colure_cast_bf16_to_f32 if is_bf16 else _core.lib.colure_cast_f16_to_f32
+        _core.check(fn(self.ptr, out.ptr, self.numel), "to_fp32")
+        if req:
+            src_dtype = self.dtype
+            def _bwd(g):
+                dx = Tensor(self.shape, dtype=src_dtype)
+                bfn = _core.lib.colure_cast_f32_to_bf16 if is_bf16 else _core.lib.colure_cast_f32_to_f16
+                _core.check(bfn(g.ptr, dx.ptr, self.numel), "to_fp32_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
         return out
 
     def item(self) -> float:
@@ -490,7 +545,7 @@ def _unary_op(x: Tensor, op_id: int, name: str) -> Tensor:
 # ---- High-Performance Fused Ops ----
 
 def linear(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None) -> Tensor:
-    """Computes Y = X @ W^T + b using cuBLAS TF32 Tensor Cores. X: [..., K], W: [N, K]."""
+    """Computes Y = X @ W^T + b using Tensor Cores (TF32, FP16 AMP, or native BF16/FP16)."""
     in_shape = x.shape
     K = in_shape[-1]
     N, K_w = weight.shape
@@ -500,6 +555,36 @@ def linear(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None) -> Tensor:
 
     req = (x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)) and _GRAD_ENABLED
     parents = [x, weight] + ([bias] if bias is not None else [])
+
+    # Native zero-cast BF16 / FP16 Tensor-Core path (2x lower VRAM!)
+    if x.dtype == weight.dtype and x.dtype in ("bfloat16", "float16"):
+        assert bias is None, "Native BF16/FP16 linear expects bias=None"
+        dt = x.dtype
+        gemm_lp = _core.lib.colure_gemm_bf16 if dt == "bfloat16" else _core.lib.colure_gemm_fp16
+        out = Tensor(out_shape, dtype=dt, requires_grad=req, _parents=tuple(parents) if req else ())
+        _core.check(gemm_lp(x.ptr, weight.ptr, out.ptr, M, N, K, 0, 1, 1.0, 0.0, 1), f"linear_fwd_{dt}")
+        if req:
+            def _bwd_lp(dy):
+                if x.requires_grad:
+                    dx = Tensor(in_shape, dtype=dt)
+                    _core.check(
+                        gemm_lp(dy.ptr, weight.ptr, dx.ptr, M, K, N, 0, 0, 1.0, 0.0, 1),
+                        f"linear_bwd_dx_{dt}",
+                    )
+                    x._accum_grad(dx)
+                if weight.requires_grad:
+                    if weight.grad is None:
+                        weight.grad = Tensor(weight.shape, dtype=dt)
+                        beta = 0.0
+                    else:
+                        beta = 1.0
+                    _core.check(
+                        gemm_lp(dy.ptr, x.ptr, weight.grad.ptr, N, K, M, 1, 0, 1.0, beta, 1),
+                        f"linear_bwd_dw_{dt}",
+                    )
+            out._backward_fn = _bwd_lp
+        return out
+
     out = Tensor(out_shape, requires_grad=req, _parents=tuple(parents) if req else ())
     gemm_fn = _core.lib.colure_gemm_fp16_tc if _AMP_ENABLED else _core.lib.colure_gemm_f32
 

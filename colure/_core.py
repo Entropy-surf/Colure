@@ -300,6 +300,24 @@ lib.colure_nhwc_to_nchw_f32.restype = c_int
 lib.colure_nchw_to_nhwc_f32.argtypes = [c_ptr, c_ptr, c_int, c_int, c_int]
 lib.colure_nchw_to_nhwc_f32.restype = c_int
 
+# Native BF16 / FP16 Cast & Tensor-Core GEMM
+lib.colure_cast_f32_to_f16.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_cast_f32_to_f16.restype = c_int
+lib.colure_cast_f16_to_f32.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_cast_f16_to_f32.restype = c_int
+lib.colure_cast_f32_to_bf16.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_cast_f32_to_bf16.restype = c_int
+lib.colure_cast_bf16_to_f32.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_cast_bf16_to_f32.restype = c_int
+lib.colure_gemm_bf16.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_float, c_float, c_int
+]
+lib.colure_gemm_bf16.restype = c_int
+lib.colure_gemm_fp16.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_float, c_float, c_int
+]
+lib.colure_gemm_fp16.restype = c_int
+
 
 def check(code: int, op: str = "") -> None:
     if code != 0:

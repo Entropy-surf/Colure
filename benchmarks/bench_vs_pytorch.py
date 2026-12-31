@@ -258,6 +258,27 @@ def bench_llm_training():
     pt_ms = (time.perf_counter() - t0) * 1000 / 15
     pt_vram = torch.cuda.max_memory_allocated() / 1e6
     pt_params = sum(p.numel() for p in pt_model.parameters())
+
+    # PyTorch BF16 AMP
+    for _ in range(5):
+        pt_opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _, loss = pt_model(xt, yt)
+        loss.backward()
+        pt_opt.step()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    for _ in range(15):
+        pt_opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _, loss = pt_model(xt, yt)
+        loss.backward()
+        pt_opt.step()
+    torch.cuda.synchronize()
+    pt_bf16_ms = (time.perf_counter() - t0) * 1000 / 15
+    pt_bf16_vram = torch.cuda.max_memory_allocated() / 1e6
+
     del pt_model, pt_opt, xt, yt
     torch.cuda.empty_cache()
 
@@ -351,6 +372,7 @@ def bench_llm_training():
 
     print(f"  Model: {pt_params/1e6:.1f}M params | Batch={B}x{T} ({tokens_per_step} tok/step)")
     print(f"  PyTorch Eager:        {pt_ms:7.2f} ms/step ({tokens_per_step/(pt_ms/1e3):7.0f} tok/s) | Peak VRAM: {pt_vram:6.1f} MB")
+    print(f"  PyTorch BF16 AMP:     {pt_bf16_ms:7.2f} ms/step ({tokens_per_step/(pt_bf16_ms/1e3):7.0f} tok/s) | Peak VRAM: {pt_bf16_vram:6.1f} MB")
     print(f"  Colure (Fused):       {co_ms:7.2f} ms/step ({tokens_per_step/(co_ms/1e3):7.0f} tok/s) | Peak VRAM: {co_vram:6.1f} MB  ({pt_ms/co_ms:.2f}x speed, {pt_vram/co_vram:.2f}x less VRAM)")
     print(f"  Colure (Fused+FP16):  {amp_ms:7.2f} ms/step ({tokens_per_step/(amp_ms/1e3):7.0f} tok/s) | Peak VRAM: {amp_vram:6.1f} MB  ({pt_ms/amp_ms:.2f}x speed, {pt_vram/amp_vram:.2f}x less VRAM)")
     print(f"  Colure (FP16+Graph):  {graph_ms:7.2f} ms/step ({tokens_per_step/(graph_ms/1e3):7.0f} tok/s) | Peak VRAM: {graph_vram:6.1f} MB  ({pt_ms/graph_ms:.2f}x speed, {pt_vram/graph_vram:.2f}x less VRAM)")
@@ -537,10 +559,31 @@ def bench_long_context_wy_vs_sdpa():
         del qc, kc, vc, ac, bc
         colure.cuda.empty_cache()
 
+        # Colure Block-Tiled FP16 Tensor-Core FlashAttention-2
+        q_fa_np = np.ascontiguousarray(q_np.transpose(1, 0, 2).reshape(1, T, BH, D))
+        k_fa_np = np.ascontiguousarray(k_np.transpose(1, 0, 2).reshape(1, T, BH, D))
+        v_fa_np = np.ascontiguousarray(v_np.transpose(1, 0, 2).reshape(1, T, BH, D))
+        qfa = colure.Tensor.from_numpy(q_fa_np)
+        kfa = colure.Tensor.from_numpy(k_fa_np)
+        vfa = colure.Tensor.from_numpy(v_fa_np)
+        fa_iters = 10 if T <= 4096 else 3
+        with colure.no_grad():
+            for _ in range(2):
+                _ = colure.flash_attention(qfa, kfa, vfa, causal=True)
+            colure.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(fa_iters):
+                _ = colure.flash_attention(qfa, kfa, vfa, causal=True)
+            colure.cuda.synchronize()
+        fa_ms = (time.perf_counter() - t0) * 1000 / fa_iters
+        del qfa, kfa, vfa
+        colure.cuda.empty_cache()
+
         print(
             f"  T={T:5d} [BH={BH},D={D}]: "
             f"PyTorch BF16 SDPA {sdpa_ms:6.2f} ms | "
-            f"Colure WY DeltaNet {wy_ms:6.2f} ms -> {sdpa_ms/wy_ms:.2f}x"
+            f"FlashAttn2 {fa_ms:6.2f} ms | "
+            f"WY DeltaNet {wy_ms:6.2f} ms -> WY {sdpa_ms/wy_ms:.2f}x"
         )
 
 

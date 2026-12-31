@@ -407,40 +407,233 @@ pub fn flash_attn_fwd(
         return res;
     }
 
-    let func = rt.kernels.get("flash_attn_fwd_f32").unwrap();
-    let warps_per_block = 4u32;
-    let grid_x = div_ceil(t as u64, warps_per_block as u64);
-    let mut q = q;
-    let mut k = k;
-    let mut v = v;
-    let mut o = o;
-    let mut l = l;
-    let mut b = b;
-    let mut t = t;
-    let mut h = h;
-    let mut d = d;
-    let mut scale = scale;
-    let mut causal = causal;
-    let mut params: [*mut c_void; 11] = [
-        &mut q as *mut _ as *mut c_void,
-        &mut k as *mut _ as *mut c_void,
-        &mut v as *mut _ as *mut c_void,
-        &mut o as *mut _ as *mut c_void,
-        &mut l as *mut _ as *mut c_void,
-        &mut b as *mut _ as *mut c_void,
-        &mut t as *mut _ as *mut c_void,
-        &mut h as *mut _ as *mut c_void,
-        &mut d as *mut _ as *mut c_void,
-        &mut scale as *mut _ as *mut c_void,
-        &mut causal as *mut _ as *mut c_void,
-    ];
-    rt.launch(
-        func,
-        (grid_x, h as u32, b as u32),
-        (32, warps_per_block, 1),
-        0,
-        &mut params,
-    )
+    // Block-Tiled FP16 Tensor-Core FlashAttention-2 for ANY T > 512 (O(T) VRAM!)
+    const BC: i32 = 256;
+    let bh = b * h;
+    let td_elems = (bh as usize) * (t as usize) * (d as usize);
+    let td_f32_bytes = td_elems * 4;
+    let td_f16_bytes = td_elems * 2;
+    let ml_bytes = (bh as usize) * (t as usize) * 4;
+    let tile_elems = (bh as usize) * (t as usize) * (BC as usize);
+
+    let q_h = rt.allocator.alloc(td_f32_bytes)?;
+    let k_h = rt.allocator.alloc(td_f32_bytes)?;
+    let v_h = rt.allocator.alloc(td_f32_bytes)?;
+    let q_f16 = rt.allocator.alloc(td_f16_bytes)?;
+    let k_f16 = rt.allocator.alloc(td_f16_bytes)?;
+    let v_f16 = rt.allocator.alloc(td_f16_bytes)?;
+
+    let mut res = permute_bthd_bhtd(rt, q, q_h, b, t, h, d, 0);
+    if res.is_ok() {
+        res = permute_bthd_bhtd(rt, k, k_h, b, t, h, d, 0);
+    }
+    if res.is_ok() {
+        res = permute_bthd_bhtd(rt, v, v_h, b, t, h, d, 0);
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, q_h, q_f16, td_elems as i64);
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, k_h, k_f16, td_elems as i64);
+    }
+    if res.is_ok() {
+        res = cast_f32_to_f16(rt, v_h, v_f16, td_elems as i64);
+    }
+    // Free FP32 permuted Q/K/V immediately to halve peak VRAM!
+    rt.allocator.free(q_h);
+    rt.allocator.free(k_h);
+    rt.allocator.free(v_h);
+
+    let o_h = rt.allocator.alloc(td_f32_bytes)?;
+    let m_buf = rt.allocator.alloc(ml_bytes)?;
+    let l_buf = rt.allocator.alloc(ml_bytes)?;
+    let mut s_tile = rt.allocator.alloc(tile_elems * 4)?;
+    let mut p_tile_f16 = rt.allocator.alloc(tile_elems * 2)?;
+
+    if res.is_ok() {
+        res = rt.zero(o_h, td_f32_bytes);
+    }
+    if res.is_ok() {
+        res = fill_f32(rt, m_buf, -1e30f32, (bh as i64) * (t as i64));
+    }
+    if res.is_ok() {
+        res = rt.zero(l_buf, ml_bytes);
+    }
+
+    let f_sm = rt
+        .kernels
+        .get("flash_attn_tile_softmax_f32_to_f16")
+        .unwrap();
+    let f_fin = rt
+        .kernels
+        .get("flash_attn_finalize_bhtd_to_bthd_f32")
+        .unwrap();
+    let stride_td = (t as i64) * (d as i64);
+    let zero: f32 = 0.0;
+    let one: f32 = 1.0;
+
+    if res.is_ok() {
+        let mut k_start = 0i32;
+        while k_start < t {
+            let k_len = (t - k_start).min(BC);
+            let q_start = if causal != 0 { k_start } else { 0 };
+            let q_len = t - q_start;
+            let q_f16_off = q_f16 + (q_start as u64) * (d as u64) * 2;
+            let k_f16_off = k_f16 + (k_start as u64) * (d as u64) * 2;
+            let v_f16_off = v_f16 + (k_start as u64) * (d as u64) * 2;
+            let o_h_off = o_h + (q_start as u64) * (d as u64) * 4;
+            let stride_sp = (q_len as i64) * (k_len as i64);
+
+            // S_tile[bh, 0..q_len, 0..k_len] = scale * Q_f16 @ K_f16^T
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_T,
+                        CUBLAS_OP_N,
+                        k_len,
+                        q_len,
+                        d,
+                        &scale as *const f32 as *const c_void,
+                        k_f16_off as *const c_void,
+                        CUDA_R_16F,
+                        d,
+                        stride_td,
+                        q_f16_off as *const c_void,
+                        CUDA_R_16F,
+                        d,
+                        stride_td,
+                        &zero as *const f32 as *const c_void,
+                        s_tile as *mut c_void,
+                        CUDA_R_32F,
+                        k_len,
+                        stride_sp,
+                        bh,
+                        CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa2_tile_qk_fp16",
+            );
+            if res.is_err() {
+                break;
+            }
+
+            // Online softmax (FP32 stats) -> P_tile (FP16) + rescale O_h
+            let mut m_p = m_buf;
+            let mut l_p = l_buf;
+            let mut oh_p = o_h;
+            let mut bh_i = bh;
+            let mut t_i = t;
+            let mut d_i = d;
+            let mut qs_i = q_start;
+            let mut ql_i = q_len;
+            let mut ks_i = k_start;
+            let mut kl_i = k_len;
+            let mut c_i = causal;
+            let mut p_sm: [*mut c_void; 13] = [
+                &mut s_tile as *mut _ as *mut c_void,
+                &mut p_tile_f16 as *mut _ as *mut c_void,
+                &mut m_p as *mut _ as *mut c_void,
+                &mut l_p as *mut _ as *mut c_void,
+                &mut oh_p as *mut _ as *mut c_void,
+                &mut bh_i as *mut _ as *mut c_void,
+                &mut t_i as *mut _ as *mut c_void,
+                &mut d_i as *mut _ as *mut c_void,
+                &mut qs_i as *mut _ as *mut c_void,
+                &mut ql_i as *mut _ as *mut c_void,
+                &mut ks_i as *mut _ as *mut c_void,
+                &mut kl_i as *mut _ as *mut c_void,
+                &mut c_i as *mut _ as *mut c_void,
+            ];
+            res = rt.launch(
+                f_sm,
+                (q_len as u32, bh as u32, 1),
+                (256, 1, 1),
+                0,
+                &mut p_sm,
+            );
+            if res.is_err() {
+                break;
+            }
+
+            // O_h[bh, q_start..T, D] += P_tile_f16 @ V_f16
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_N,
+                        d,
+                        q_len,
+                        k_len,
+                        &one as *const f32 as *const c_void,
+                        v_f16_off as *const c_void,
+                        CUDA_R_16F,
+                        d,
+                        stride_td,
+                        p_tile_f16 as *const c_void,
+                        CUDA_R_16F,
+                        k_len,
+                        stride_sp,
+                        &one as *const f32 as *const c_void,
+                        o_h_off as *mut c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        bh,
+                        CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa2_tile_pv_fp16",
+            );
+            if res.is_err() {
+                break;
+            }
+            k_start += BC;
+        }
+    }
+
+    if res.is_ok() {
+        let mut oh_p = o_h;
+        let mut m_p = m_buf;
+        let mut l_p = l_buf;
+        let mut o_out = o;
+        let mut l_out = l;
+        let mut b_i = b;
+        let mut t_i = t;
+        let mut h_i = h;
+        let mut d_i = d;
+        let mut p_fin: [*mut c_void; 9] = [
+            &mut oh_p as *mut _ as *mut c_void,
+            &mut m_p as *mut _ as *mut c_void,
+            &mut l_p as *mut _ as *mut c_void,
+            &mut o_out as *mut _ as *mut c_void,
+            &mut l_out as *mut _ as *mut c_void,
+            &mut b_i as *mut _ as *mut c_void,
+            &mut t_i as *mut _ as *mut c_void,
+            &mut h_i as *mut _ as *mut c_void,
+            &mut d_i as *mut _ as *mut c_void,
+        ];
+        res = rt.launch(
+            f_fin,
+            (div_ceil(td_elems as u64, 256), 1, 1),
+            (256, 1, 1),
+            0,
+            &mut p_fin,
+        );
+    }
+
+    rt.allocator.free(q_f16);
+    rt.allocator.free(k_f16);
+    rt.allocator.free(v_f16);
+    rt.allocator.free(o_h);
+    rt.allocator.free(m_buf);
+    rt.allocator.free(l_buf);
+    rt.allocator.free(s_tile);
+    rt.allocator.free(p_tile_f16);
+    res
 }
 
 pub fn flash_attn_bwd(
@@ -2905,5 +3098,129 @@ pub fn layout_conv_f32(
         (256, 1, 1),
         0,
         &mut params,
+    )
+}
+
+fn launch_cast(
+    rt: &mut CudaRuntime,
+    kernel_name: &str,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get(kernel_name).unwrap();
+    let mut src = src;
+    let mut dst = dst;
+    let mut n = n;
+    let mut params: [*mut c_void; 3] = [
+        &mut src as *mut _ as *mut c_void,
+        &mut dst as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn cast_f32_to_f16(
+    rt: &mut CudaRuntime,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    launch_cast(rt, "cast_f32_to_f16", src, dst, n)
+}
+
+pub fn cast_f16_to_f32(
+    rt: &mut CudaRuntime,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    launch_cast(rt, "cast_f16_to_f32", src, dst, n)
+}
+
+pub fn cast_f32_to_bf16(
+    rt: &mut CudaRuntime,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    launch_cast(rt, "cast_f32_to_bf16", src, dst, n)
+}
+
+pub fn cast_bf16_to_f32(
+    rt: &mut CudaRuntime,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    launch_cast(rt, "cast_bf16_to_f32", src, dst, n)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_lowp_native(
+    rt: &CudaRuntime,
+    a: CUdeviceptr,
+    b: CUdeviceptr,
+    c: CUdeviceptr,
+    m: i32,
+    n: i32,
+    k: i32,
+    trans_a: bool,
+    trans_b: bool,
+    alpha: f32,
+    beta: f32,
+    is_bf16: bool,
+    out_is_16: bool,
+) -> Result<(), String> {
+    let (op_b, lda) = if trans_b {
+        (CUBLAS_OP_T, k)
+    } else {
+        (CUBLAS_OP_N, n)
+    };
+    let (op_a, ldb) = if trans_a {
+        (CUBLAS_OP_T, m)
+    } else {
+        (CUBLAS_OP_N, k)
+    };
+    let ldc = n;
+    let in_type = if is_bf16 { CUDA_R_16BF } else { CUDA_R_16F };
+    let out_type = if out_is_16 { in_type } else { CUDA_R_32F };
+
+    check_cublas(
+        unsafe {
+            cublasGemmEx(
+                rt.cublas,
+                op_b,
+                op_a,
+                n,
+                m,
+                k,
+                &alpha as *const f32 as *const c_void,
+                b as *const c_void,
+                in_type,
+                lda,
+                a as *const c_void,
+                in_type,
+                ldb,
+                &beta as *const f32 as *const c_void,
+                c as *mut c_void,
+                out_type,
+                ldc,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        },
+        if is_bf16 {
+            "cublasGemmEx(bf16_native)"
+        } else {
+            "cublasGemmEx(fp16_native)"
+        },
     )
 }

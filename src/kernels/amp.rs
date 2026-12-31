@@ -30,6 +30,36 @@ extern "C" __global__ void cast_f16_to_f32(
         dst[i] = v;
     }
 }
+
+extern "C" __global__ void cast_f32_to_bf16(
+    const float* __restrict__ src,
+    unsigned short* __restrict__ dst,
+    long long n
+) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        unsigned int bits = __float_as_uint(src[i]);
+        unsigned int lsb = (bits >> 16) & 1u;
+        bits += 0x7fffu + lsb;
+        dst[i] = (unsigned short)(bits >> 16);
+    }
+}
+
+extern "C" __global__ void cast_bf16_to_f32(
+    const unsigned short* __restrict__ src,
+    float* __restrict__ dst,
+    long long n
+) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __uint_as_float(((unsigned int)src[i]) << 16);
+    }
+}
 "#;
 
-pub const AMP_KERNEL_NAMES: &[&str] = &["cast_f32_to_f16", "cast_f16_to_f32"];
+pub const AMP_KERNEL_NAMES: &[&str] = &[
+    "cast_f32_to_f16",
+    "cast_f16_to_f32",
+    "cast_f32_to_bf16",
+    "cast_bf16_to_f32",
+];

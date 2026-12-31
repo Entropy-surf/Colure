@@ -1174,6 +1174,116 @@ extern "C" __global__ void concat_qkv_rope_bwd_f32(
     dqkv[row_base + 2LL * D + d]          = dv[out_base + d];
     dqkv[row_base + 2LL * D + d + half_d] = dv[out_base + d + half_d];
 }
+
+// ============================================================================
+// 13. Block-Tiled FP16 Tensor-Core FlashAttention-2 Helpers (Any T, O(T) VRAM)
+// ============================================================================
+extern "C" __global__ void flash_attn_tile_softmax_f32_to_f16(
+    const float* __restrict__ S_tile,
+    unsigned short* __restrict__ P_tile_f16,
+    float* __restrict__ M_buf,
+    float* __restrict__ L_buf,
+    float* __restrict__ O_h,
+    int BH, int T, int D,
+    int q_start, int q_len,
+    int k_start, int k_len,
+    int causal
+) {
+    int q_local = blockIdx.x;
+    int bh = blockIdx.y;
+    if (q_local >= q_len || bh >= BH) return;
+    int q_global = q_start + q_local;
+    int k_end = causal ? min(k_len, q_global - k_start + 1) : k_len;
+
+    const float* s_row = S_tile + ((long long)bh * q_len + q_local) * k_len;
+    unsigned short* p_row = P_tile_f16 + ((long long)bh * q_len + q_local) * k_len;
+
+    if (k_end <= 0) {
+        for (int k = threadIdx.x; k < k_len; k += blockDim.x) {
+            p_row[k] = 0;
+        }
+        return;
+    }
+
+    __shared__ float smem[32];
+    __shared__ float s_m_new;
+    __shared__ float s_alpha;
+    __shared__ int s_rescale;
+
+    float m_tile = -1e38f;
+    for (int k = threadIdx.x; k < k_end; k += blockDim.x) {
+        m_tile = fmaxf(m_tile, s_row[k]);
+    }
+    m_tile = block_reduce_max(m_tile, smem);
+
+    if (threadIdx.x == 0) {
+        float m_old = M_buf[(long long)bh * T + q_global];
+        float m_new = fmaxf(m_old, m_tile);
+        float alpha = (m_old > -1e20f) ? __expf(m_old - m_new) : 0.0f;
+        s_m_new = m_new;
+        s_alpha = alpha;
+        s_rescale = (m_old > -1e20f && alpha != 1.0f) ? 1 : 0;
+    }
+    __syncthreads();
+
+    float m_new = s_m_new;
+    float alpha = s_alpha;
+    float l_tile = 0.0f;
+
+    for (int k = threadIdx.x; k < k_end; k += blockDim.x) {
+        float p = __expf(s_row[k] - m_new);
+        unsigned short h;
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(p));
+        p_row[k] = h;
+        l_tile += p;
+    }
+    for (int k = k_end + threadIdx.x; k < k_len; k += blockDim.x) {
+        p_row[k] = 0;
+    }
+    l_tile = block_reduce_sum(l_tile, smem);
+
+    if (threadIdx.x == 0) {
+        long long idx = (long long)bh * T + q_global;
+        M_buf[idx] = m_new;
+        L_buf[idx] = L_buf[idx] * alpha + l_tile;
+    }
+
+    if (s_rescale) {
+        float* o_row = O_h + ((long long)bh * T + q_global) * D;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            o_row[d] *= alpha;
+        }
+    }
+}
+
+extern "C" __global__ void flash_attn_finalize_bhtd_to_bthd_f32(
+    const float* __restrict__ O_h,
+    const float* __restrict__ M_buf,
+    const float* __restrict__ L_buf,
+    float* __restrict__ O_out,
+    float* __restrict__ L_out,
+    int B, int T, int H, int D
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)B * T * H * D;
+    if (idx >= total) return;
+
+    int d = idx % D;
+    long long tmp = idx / D;
+    int t = tmp % T;
+    tmp /= T;
+    int h = tmp % H;
+    int b = tmp / H;
+    int bh = b * H + h;
+
+    long long ml_idx = (long long)bh * T + t;
+    float l_val = L_buf[ml_idx] + 1e-12f;
+    float inv_l = 1.0f / l_val;
+    O_out[(((long long)b * T + t) * H + h) * D + d] = O_h[idx] * inv_l;
+    if (d == 0 && L_out != nullptr) {
+        L_out[ml_idx] = M_buf[ml_idx] + logf(l_val);
+    }
+}
 "#;
 
 pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
@@ -1205,4 +1315,6 @@ pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
     "swiglu_packed_bwd_f32",
     "split_qkv_rope_f32",
     "concat_qkv_rope_bwd_f32",
+    "flash_attn_tile_softmax_f32_to_f16",
+    "flash_attn_finalize_bhtd_to_bthd_f32",
 ];

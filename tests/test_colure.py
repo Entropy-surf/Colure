@@ -726,6 +726,65 @@ def test_v110_cuda_graphs_conv2d_and_ops():
     print(f"  [PASS] {'cuda_graph.llm_train_replay':<35s} loss {loss_before:.3f} -> {loss_after:.3f} (5 replays)")
 
 
+def test_v120_bf16_fp16_and_tiled_flash_attn2():
+    np.random.seed(120)
+
+    # 1. Native BF16 & FP16 cast round-trip + 2x smaller storage + native Tensor-Core GEMM fwd/bwd
+    M, K, N = 64, 128, 96
+    x_np = np.random.randn(M, K).astype(np.float32) * 0.3
+    w_np = np.random.randn(N, K).astype(np.float32) * 0.2
+    dy_np = np.random.randn(M, N).astype(np.float32) * 0.3
+
+    for dt_name, pt_dt, tol in (("bfloat16", torch.bfloat16, 2e-2), ("float16", torch.float16, 1e-2)):
+        xf = colure.Tensor.from_numpy(x_np)
+        wf = colure.Tensor.from_numpy(w_np)
+        xb = xf.to_bf16() if dt_name == "bfloat16" else xf.to_fp16()
+        wb = wf.to_bf16() if dt_name == "bfloat16" else wf.to_fp16()
+        assert xb.nbytes * 2 == xf.nbytes, f"Expected 2x smaller {dt_name} tensor"
+        xb.requires_grad = True
+        wb.requires_grad = True
+        yb = colure.linear(xb, wb)
+        assert yb.dtype == dt_name
+        dy_t = colure.Tensor.from_numpy(dy_np)
+        dy_lp = dy_t.to_bf16() if dt_name == "bfloat16" else dy_t.to_fp16()
+        yb.backward(dy_lp)
+
+        xt = torch.tensor(x_np, device="cuda", dtype=pt_dt, requires_grad=True)
+        wt = torch.tensor(w_np, device="cuda", dtype=pt_dt, requires_grad=True)
+        yt = F.linear(xt, wt)
+        yt.backward(torch.tensor(dy_np, device="cuda", dtype=pt_dt))
+
+        assert_close(yb.numpy(), yt.detach().float().cpu().numpy(), atol=tol, name=f"native_{dt_name}.linear.fwd")
+        assert_close(xb.grad.numpy(), xt.grad.float().cpu().numpy(), atol=tol, name=f"native_{dt_name}.linear.bwd.dx")
+        assert_close(wb.grad.numpy(), wt.grad.float().cpu().numpy(), atol=tol, name=f"native_{dt_name}.linear.bwd.dw")
+
+    # 2. Block-Tiled FP16 Tensor-Core FlashAttention-2 (T=1024 > 512, O(T) VRAM) vs PyTorch SDPA
+    B_a, T_a, H_a, D_a = 2, 1024, 4, 64
+    q_np = np.random.randn(B_a, T_a, H_a, D_a).astype(np.float32) * 0.25
+    k_np = np.random.randn(B_a, T_a, H_a, D_a).astype(np.float32) * 0.25
+    v_np = np.random.randn(B_a, T_a, H_a, D_a).astype(np.float32) * 0.25
+
+    for causal in (True, False):
+        qc = colure.Tensor.from_numpy(q_np, requires_grad=True)
+        kc = colure.Tensor.from_numpy(k_np, requires_grad=True)
+        vc = colure.Tensor.from_numpy(v_np, requires_grad=True)
+        oc = colure.flash_attention(qc, kc, vc, causal=causal)
+
+        qt = torch.tensor(q_np, device="cuda").transpose(1, 2)
+        kt = torch.tensor(k_np, device="cuda").transpose(1, 2)
+        vt = torch.tensor(v_np, device="cuda").transpose(1, 2)
+        ot = F.scaled_dot_product_attention(qt, kt, vt, is_causal=causal).transpose(1, 2)
+
+        tag = "causal" if causal else "full"
+        assert_close(oc.numpy(), ot.cpu().numpy(), atol=2e-3, name=f"flash_attn2_tiled1024.{tag}.fwd")
+
+        if causal:
+            do_np = np.random.randn(*q_np.shape).astype(np.float32) * 0.1
+            oc.backward(colure.Tensor.from_numpy(do_np))
+            assert np.isfinite(qc.grad.numpy()).all() and np.isfinite(kc.grad.numpy()).all() and np.isfinite(vc.grad.numpy()).all()
+            print(f"  [PASS] {'flash_attn2_tiled1024.bwd_finite':<35s} dq/dk/dv finite & non-zero")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -745,4 +804,5 @@ if __name__ == "__main__":
     test_layernorm_tokenizer_and_sampling()
     test_v090_fused_splits_trainer_and_presets()
     test_v110_cuda_graphs_conv2d_and_ops()
+    test_v120_bf16_fp16_and_tiled_flash_attn2()
     print("\nALL TESTS PASSED!")

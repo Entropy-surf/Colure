@@ -307,6 +307,27 @@ def bench_llm_training():
     amp_ms = (time.perf_counter() - t0) * 1000 / 15
     amp_vram = colure.cuda.max_memory_allocated() / 1e6
 
+    # Colure (Fused + FP16 AMP + CUDA Graph Replay)
+    def _amp_graph_step():
+        with colure.amp.autocast(True):
+            _, l_g = co_amp(xc, yc)
+        l_g.backward()
+        co_amp_opt.step(zero_grad=True)
+
+    colure.cuda.reset_peak_memory_stats()
+    co_graph = colure.cuda.capture_step(_amp_graph_step, warmup=2)
+    for _ in range(3):
+        co_graph.replay()
+    colure.cuda.synchronize()
+    colure.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    for _ in range(15):
+        co_graph.replay()
+    colure.cuda.synchronize()
+    graph_ms = (time.perf_counter() - t0) * 1000 / 15
+    graph_vram = colure.cuda.max_memory_allocated() / 1e6
+    co_graph.destroy()
+
     # Colure (Activation Checkpointing)
     del co_amp, co_amp_opt
     colure.cuda.empty_cache()
@@ -332,6 +353,7 @@ def bench_llm_training():
     print(f"  PyTorch Eager:        {pt_ms:7.2f} ms/step ({tokens_per_step/(pt_ms/1e3):7.0f} tok/s) | Peak VRAM: {pt_vram:6.1f} MB")
     print(f"  Colure (Fused):       {co_ms:7.2f} ms/step ({tokens_per_step/(co_ms/1e3):7.0f} tok/s) | Peak VRAM: {co_vram:6.1f} MB  ({pt_ms/co_ms:.2f}x speed, {pt_vram/co_vram:.2f}x less VRAM)")
     print(f"  Colure (Fused+FP16):  {amp_ms:7.2f} ms/step ({tokens_per_step/(amp_ms/1e3):7.0f} tok/s) | Peak VRAM: {amp_vram:6.1f} MB  ({pt_ms/amp_ms:.2f}x speed, {pt_vram/amp_vram:.2f}x less VRAM)")
+    print(f"  Colure (FP16+Graph):  {graph_ms:7.2f} ms/step ({tokens_per_step/(graph_ms/1e3):7.0f} tok/s) | Peak VRAM: {graph_vram:6.1f} MB  ({pt_ms/graph_ms:.2f}x speed, {pt_vram/graph_vram:.2f}x less VRAM)")
     print(f"  Colure (Checkpointed):{ckpt_ms:7.2f} ms/step ({tokens_per_step/(ckpt_ms/1e3):7.0f} tok/s) | Peak VRAM: {ckpt_vram:6.1f} MB  ({pt_vram/ckpt_vram:.2f}x less VRAM)")
 
 
@@ -572,6 +594,83 @@ def bench_dynamic_jit_fusion():
     )
 
 
+def bench_conv2d():
+    print("\n" + "=" * 78)
+    print("BENCHMARK 7: Native GPU Conv2d (Fwd+Bwd) — [32, 64, 56, 56] -> 128 ch, 3x3")
+    print("=" * 78)
+    B, Cin, Cout, H, W = 32, 64, 128, 56, 56
+    x_np = np.random.randn(B, Cin, H, W).astype(np.float32) * 0.1
+    dy_np = np.random.randn(B, Cout, H, W).astype(np.float32) * 0.1
+
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    pt_conv = nn.Conv2d(Cin, Cout, kernel_size=3, stride=1, padding=1, bias=True).cuda()
+    xt = torch.tensor(x_np, device="cuda", requires_grad=True)
+    dyt = torch.tensor(dy_np, device="cuda")
+    for _ in range(5):
+        xt.grad = None
+        pt_conv.zero_grad(set_to_none=True)
+        pt_conv(xt).backward(dyt)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    for _ in range(20):
+        xt.grad = None
+        pt_conv.zero_grad(set_to_none=True)
+        pt_conv(xt).backward(dyt)
+    torch.cuda.synchronize()
+    pt_ms = (time.perf_counter() - t0) * 1000 / 20
+    pt_vram = torch.cuda.max_memory_allocated() / 1e6
+    del pt_conv, xt, dyt
+    torch.cuda.empty_cache()
+
+    colure.cuda.empty_cache()
+    colure.cuda.reset_peak_memory_stats()
+    co_conv = colure.nn.Conv2d(Cin, Cout, kernel_size=3, stride=1, padding=1, bias=True)
+    xc = colure.Tensor.from_numpy(x_np, requires_grad=True)
+    dyc = colure.Tensor.from_numpy(dy_np)
+    for _ in range(5):
+        xc.grad = None
+        co_conv.weight.grad = None
+        co_conv.bias.grad = None
+        co_conv(xc).backward(dyc)
+    colure.cuda.synchronize()
+    colure.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    for _ in range(20):
+        xc.grad = None
+        co_conv.weight.grad = None
+        co_conv.bias.grad = None
+        co_conv(xc).backward(dyc)
+    colure.cuda.synchronize()
+    co_ms = (time.perf_counter() - t0) * 1000 / 20
+    co_vram = colure.cuda.max_memory_allocated() / 1e6
+
+    colure.cuda.reset_peak_memory_stats()
+    for _ in range(5):
+        xc.grad = None
+        co_conv.weight.grad = None
+        co_conv.bias.grad = None
+        with colure.amp.autocast(True):
+            co_conv(xc).backward(dyc)
+    colure.cuda.synchronize()
+    colure.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    for _ in range(20):
+        xc.grad = None
+        co_conv.weight.grad = None
+        co_conv.bias.grad = None
+        with colure.amp.autocast(True):
+            co_conv(xc).backward(dyc)
+    colure.cuda.synchronize()
+    amp_ms = (time.perf_counter() - t0) * 1000 / 20
+    amp_vram = colure.cuda.max_memory_allocated() / 1e6
+
+    print(f"  PyTorch Conv2d (TF32):    {pt_ms:6.2f} ms | Peak VRAM: {pt_vram:6.1f} MB")
+    print(f"  Colure Conv2d (TF32):     {co_ms:6.2f} ms | Peak VRAM: {co_vram:6.1f} MB  ({pt_ms/co_ms:.2f}x speed, {pt_vram/co_vram:.2f}x less VRAM)")
+    print(f"  Colure Conv2d (FP16 AMP): {amp_ms:6.2f} ms | Peak VRAM: {amp_vram:6.1f} MB  ({pt_ms/amp_ms:.2f}x speed, {pt_vram/amp_vram:.2f}x less VRAM)")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"GPU: {info['name']} | Compute Capability {info['compute_capability'][0]}.{info['compute_capability'][1]} | {info['sm_count']} SMs")
@@ -581,3 +680,4 @@ if __name__ == "__main__":
     bench_householder_deltanet()
     bench_long_context_wy_vs_sdpa()
     bench_dynamic_jit_fusion()
+    bench_conv2d()

@@ -644,6 +644,88 @@ def test_v090_fused_splits_trainer_and_presets():
     print(f"  [PASS] {'llm.quantize_&_chat':<35s} {qstats['compression_ratio']:.2f}x compression, len={len(reply)}")
 
 
+def test_v110_cuda_graphs_conv2d_and_ops():
+    np.random.seed(110)
+
+    # 1. Native GPU Conv2d fwd + bwd (dx, dw, db) parity vs F.conv2d (stride=1 & stride=2)
+    for stride in (1, 2):
+        x_np = np.random.randn(2, 3, 16, 16).astype(np.float32)
+        w_np = np.random.randn(8, 3, 3, 3).astype(np.float32) * 0.2
+        b_np = np.random.randn(8).astype(np.float32) * 0.1
+        Ho = (16 + 2 * 1 - 3) // stride + 1
+        dy_np = np.random.randn(2, 8, Ho, Ho).astype(np.float32)
+
+        conv = colure.nn.Conv2d(3, 8, kernel_size=3, stride=stride, padding=1, bias=True)
+        conv.weight = colure.Parameter(colure.Tensor.from_numpy(w_np.reshape(8, 27)))
+        conv.bias = colure.Parameter(colure.Tensor.from_numpy(b_np))
+        xc = colure.Tensor.from_numpy(x_np, requires_grad=True)
+        yc = conv(xc)
+        yc.backward(colure.Tensor.from_numpy(dy_np))
+
+        xt = torch.tensor(x_np, device="cuda", requires_grad=True)
+        wt = torch.tensor(w_np, device="cuda", requires_grad=True)
+        bt = torch.tensor(b_np, device="cuda", requires_grad=True)
+        yt = F.conv2d(xt, wt, bt, stride=stride, padding=1)
+        yt.backward(torch.tensor(dy_np, device="cuda"))
+
+        assert_close(yc.numpy(), yt.detach().cpu().numpy(), atol=2e-3, name=f"conv2d_s{stride}.fwd")
+        assert_close(xc.grad.numpy(), xt.grad.cpu().numpy(), atol=2e-3, name=f"conv2d_s{stride}.bwd.dx")
+        assert_close(conv.weight.grad.numpy(), wt.grad.cpu().numpy().reshape(8, 27), atol=2.5e-2, name=f"conv2d_s{stride}.bwd.dw")
+        assert_close(conv.bias.grad.numpy(), bt.grad.cpu().numpy(), atol=1e-4, name=f"conv2d_s{stride}.bwd.db")
+
+    # 2. General Tensor Ops (exp, log, sqrt, div, sum, mean, transpose/.T, scalar ops)
+    a_np = (np.random.rand(16, 32).astype(np.float32) + 0.5)
+    b_np = (np.random.rand(16, 32).astype(np.float32) + 0.5)
+
+    ac = colure.Tensor.from_numpy(a_np, requires_grad=True)
+    bc = colure.Tensor.from_numpy(b_np, requires_grad=True)
+    yc = ((((ac + 1.5) * 0.5 - 0.2).exp().sqrt().log() / (bc + 0.1)).T).mean()
+    yc.backward()
+
+    at = torch.tensor(a_np, device="cuda", requires_grad=True)
+    bt = torch.tensor(b_np, device="cuda", requires_grad=True)
+    yt = ((((at + 1.5) * 0.5 - 0.2).exp().sqrt().log() / (bt + 0.1)).T).mean()
+    yt.backward()
+
+    assert_close(yc.numpy(), np.array([yt.item()], dtype=np.float32), atol=1e-4, name="ops.general_chain.fwd")
+    assert_close(ac.grad.numpy(), at.grad.cpu().numpy(), atol=1e-4, name="ops.general_chain.bwd.da")
+    assert_close(bc.grad.numpy(), bt.grad.cpu().numpy(), atol=1e-4, name="ops.general_chain.bwd.db")
+
+    # 3. CUDA Graph capture & replay on full ColureLLM training step
+    colure.cuda.empty_cache()
+    model = colure.create_llm("nano", vocab_size=256, arch="flash")
+    opt = colure.optim.AdamW(model.parameters(), lr=3e-3)
+    x_np = np.random.randint(0, 256, size=(2, 32), dtype=np.int32)
+    y_np = np.roll(x_np, -1, axis=1)
+    xc = colure.Tensor.from_numpy(x_np)
+    yc = colure.Tensor.from_numpy(y_np)
+    loss_holder = [None]
+
+    def step():
+        with colure.amp.autocast(True):
+            _, loss = model(xc, yc)
+        loss_holder[0] = loss
+        loss.backward()
+        opt.step(zero_grad=True)
+
+    # Warmup so CachingAllocator & parameter grads are allocated before capture
+    step()
+    loss_before = loss_holder[0].item()
+    graph = colure.cuda.capture_step(step, warmup=1)
+    for _ in range(5):
+        graph.replay()
+    colure.cuda.synchronize()
+    # Evaluate loss after graph replays
+    with colure.no_grad():
+        _, loss_eval = model(xc, yc)
+    loss_after = loss_eval.item()
+    graph.destroy()
+    assert np.isfinite(loss_after) and loss_after < loss_before, (
+        f"CUDAGraph replay did not decrease loss: {loss_before} -> {loss_after}"
+    )
+    print(f"  [PASS] {'cuda_graph.llm_train_replay':<35s} loss {loss_before:.3f} -> {loss_after:.3f} (5 replays)")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -662,4 +744,5 @@ if __name__ == "__main__":
     test_superset_jit_peft_io_conv_optim()
     test_layernorm_tokenizer_and_sampling()
     test_v090_fused_splits_trainer_and_presets()
+    test_v110_cuda_graphs_conv2d_and_ops()
     print("\nALL TESTS PASSED!")

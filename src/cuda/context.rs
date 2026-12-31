@@ -197,6 +197,57 @@ impl CudaRuntime {
             "cuMemsetD8Async",
         )
     }
+
+    pub fn graph_begin_capture(&mut self) -> Result<(), String> {
+        self.sync()?;
+        check_cu(
+            unsafe { cuStreamBeginCapture_v2(self.stream, CU_STREAM_CAPTURE_MODE_RELAXED) },
+            "cuStreamBeginCapture_v2",
+        )
+    }
+
+    pub fn graph_end_capture(&mut self) -> Result<u64, String> {
+        let mut graph: CUgraph = std::ptr::null_mut();
+        check_cu(
+            unsafe { cuStreamEndCapture(self.stream, &mut graph) },
+            "cuStreamEndCapture",
+        )?;
+        let mut exec: CUgraphExec = std::ptr::null_mut();
+        let inst_res = unsafe { cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+        unsafe {
+            let _ = cuGraphDestroy(graph);
+        }
+        check_cu(inst_res, "cuGraphInstantiateWithFlags")?;
+        Ok(exec as u64)
+    }
+
+    pub fn graph_abort_capture(&mut self) {
+        let mut graph: CUgraph = std::ptr::null_mut();
+        unsafe {
+            let _ = cuStreamEndCapture(self.stream, &mut graph);
+            if !graph.is_null() {
+                let _ = cuGraphDestroy(graph);
+            }
+        }
+    }
+
+    pub fn graph_launch(&self, handle: u64) -> Result<(), String> {
+        check_cu(
+            unsafe { cuGraphLaunch(handle as CUgraphExec, self.stream) },
+            "cuGraphLaunch",
+        )
+    }
+
+    pub fn graph_destroy(&self, handle: u64) -> Result<(), String> {
+        if handle != 0 {
+            check_cu(
+                unsafe { cuGraphExecDestroy(handle as CUgraphExec) },
+                "cuGraphExecDestroy",
+            )
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub fn get_runtime() -> Result<&'static Mutex<CudaRuntime>, String> {

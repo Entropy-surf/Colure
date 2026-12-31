@@ -2558,3 +2558,352 @@ pub fn concat_qkv_rope_bwd(
         &mut params,
     )
 }
+
+pub fn scale_f32(
+    rt: &mut CudaRuntime,
+    x: CUdeviceptr,
+    s: f32,
+    out: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("scale_f32").unwrap();
+    let mut x = x;
+    let mut s = s;
+    let mut out = out;
+    let mut n = n;
+    let mut params: [*mut c_void; 4] = [
+        &mut x as *mut _ as *mut c_void,
+        &mut s as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn fill_f32(rt: &mut CudaRuntime, out: CUdeviceptr, val: f32, n: i64) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("fill_f32").unwrap();
+    let mut out = out;
+    let mut val = val;
+    let mut n = n;
+    let mut params: [*mut c_void; 3] = [
+        &mut out as *mut _ as *mut c_void,
+        &mut val as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn fill_from_scalar_f32(
+    rt: &mut CudaRuntime,
+    s: CUdeviceptr,
+    mul: f32,
+    out: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("fill_from_scalar_f32").unwrap();
+    let mut s = s;
+    let mut mul = mul;
+    let mut out = out;
+    let mut n = n;
+    let mut params: [*mut c_void; 4] = [
+        &mut s as *mut _ as *mut c_void,
+        &mut mul as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn add_scalar_f32(
+    rt: &mut CudaRuntime,
+    x: CUdeviceptr,
+    val: f32,
+    out: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("add_scalar_f32").unwrap();
+    let mut x = x;
+    let mut val = val;
+    let mut out = out;
+    let mut n = n;
+    let mut params: [*mut c_void; 4] = [
+        &mut x as *mut _ as *mut c_void,
+        &mut val as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn div_f32(
+    rt: &mut CudaRuntime,
+    a: CUdeviceptr,
+    b: CUdeviceptr,
+    out: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("div_f32").unwrap();
+    let mut a = a;
+    let mut b = b;
+    let mut out = out;
+    let mut n = n;
+    let mut params: [*mut c_void; 4] = [
+        &mut a as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn unary_elem_f32(
+    rt: &mut CudaRuntime,
+    kernel_name: &str,
+    x: CUdeviceptr,
+    out: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get(kernel_name).unwrap();
+    let mut x = x;
+    let mut out = out;
+    let mut n = n;
+    let mut params: [*mut c_void; 3] = [
+        &mut x as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(n as u64, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn transpose_2d_f32(
+    rt: &mut CudaRuntime,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    m: i32,
+    n: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("transpose_2d_f32").unwrap();
+    let total = (m as u64) * (n as u64);
+    let mut src = src;
+    let mut dst = dst;
+    let mut m = m;
+    let mut n = n;
+    let mut params: [*mut c_void; 4] = [
+        &mut src as *mut _ as *mut c_void,
+        &mut dst as *mut _ as *mut c_void,
+        &mut m as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn reduce_sum_f32(
+    rt: &mut CudaRuntime,
+    x: CUdeviceptr,
+    out: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    rt.zero(out, 4)?;
+    let func = rt.kernels.get("reduce_sum_f32").unwrap();
+    let blocks = div_ceil(n as u64, 256).clamp(1, 256);
+    let mut x = x;
+    let mut out = out;
+    let mut n = n;
+    let mut params: [*mut c_void; 3] = [
+        &mut x as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    rt.launch(func, (blocks, 1, 1), (256, 1, 1), 0, &mut params)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn im2col_f32(
+    rt: &mut CudaRuntime,
+    x: CUdeviceptr,
+    cols: CUdeviceptr,
+    b: i32,
+    c: i32,
+    h: i32,
+    w: i32,
+    kh: i32,
+    kw: i32,
+    stride: i32,
+    pad: i32,
+    ho: i32,
+    wo: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("im2col_f32").unwrap();
+    let total = (b as u64) * (ho as u64) * (wo as u64) * (c as u64) * (kh as u64) * (kw as u64);
+    let mut x = x;
+    let mut cols = cols;
+    let mut b = b;
+    let mut c = c;
+    let mut h = h;
+    let mut w = w;
+    let mut kh = kh;
+    let mut kw = kw;
+    let mut stride = stride;
+    let mut pad = pad;
+    let mut ho = ho;
+    let mut wo = wo;
+    let mut params: [*mut c_void; 12] = [
+        &mut x as *mut _ as *mut c_void,
+        &mut cols as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut c as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+        &mut w as *mut _ as *mut c_void,
+        &mut kh as *mut _ as *mut c_void,
+        &mut kw as *mut _ as *mut c_void,
+        &mut stride as *mut _ as *mut c_void,
+        &mut pad as *mut _ as *mut c_void,
+        &mut ho as *mut _ as *mut c_void,
+        &mut wo as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn col2im_f32(
+    rt: &mut CudaRuntime,
+    dcols: CUdeviceptr,
+    dx: CUdeviceptr,
+    b: i32,
+    c: i32,
+    h: i32,
+    w: i32,
+    kh: i32,
+    kw: i32,
+    stride: i32,
+    pad: i32,
+    ho: i32,
+    wo: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("col2im_f32").unwrap();
+    let total = (b as u64) * (c as u64) * (h as u64) * (w as u64);
+    let mut dcols = dcols;
+    let mut dx = dx;
+    let mut b = b;
+    let mut c = c;
+    let mut h = h;
+    let mut w = w;
+    let mut kh = kh;
+    let mut kw = kw;
+    let mut stride = stride;
+    let mut pad = pad;
+    let mut ho = ho;
+    let mut wo = wo;
+    let mut params: [*mut c_void; 12] = [
+        &mut dcols as *mut _ as *mut c_void,
+        &mut dx as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut c as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+        &mut w as *mut _ as *mut c_void,
+        &mut kh as *mut _ as *mut c_void,
+        &mut kw as *mut _ as *mut c_void,
+        &mut stride as *mut _ as *mut c_void,
+        &mut pad as *mut _ as *mut c_void,
+        &mut ho as *mut _ as *mut c_void,
+        &mut wo as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+pub fn layout_conv_f32(
+    rt: &mut CudaRuntime,
+    kernel_name: &str,
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    b: i32,
+    hw: i32,
+    c: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get(kernel_name).unwrap();
+    let total = (b as u64) * (hw as u64) * (c as u64);
+    let mut src = src;
+    let mut dst = dst;
+    let mut b = b;
+    let mut hw = hw;
+    let mut c = c;
+    let mut params: [*mut c_void; 5] = [
+        &mut src as *mut _ as *mut c_void,
+        &mut dst as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut hw as *mut _ as *mut c_void,
+        &mut c as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}

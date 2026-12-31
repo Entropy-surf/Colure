@@ -3,11 +3,12 @@ from .io import load, load_state_dict, save, state_dict
 from .nn import create_llm
 from .trainer import Trainer
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 from .tensor import (
     Parameter,
     Tensor,
     amp_autocast,
+    conv2d,
     embedding,
     flash_attention,
     fused_cross_entropy,
@@ -72,7 +73,70 @@ class _AmpNamespace:
 amp = _AmpNamespace()
 
 
+class CUDAGraph:
+    """Captures a sequence of GPU kernel launches into a single replayable CUDA Graph."""
+
+    def __init__(self):
+        self._handle = 0
+        self._capturing = False
+
+    def capture_begin(self) -> None:
+        _core.check(_core.lib.colure_graph_begin_capture(), "graph_begin_capture")
+        self._capturing = True
+
+    def capture_end(self) -> None:
+        import ctypes
+
+        handle = ctypes.c_uint64(0)
+        rc = _core.lib.colure_graph_end_capture(ctypes.byref(handle))
+        self._capturing = False
+        _core.check(rc, "graph_end_capture")
+        self._handle = handle.value
+
+    def __enter__(self) -> "CUDAGraph":
+        self.capture_begin()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if exc_type is not None:
+            if self._capturing:
+                self._capturing = False
+                _core.lib.colure_graph_abort_capture()
+            return False
+        self.capture_end()
+        return False
+
+    def replay(self) -> None:
+        if self._handle == 0:
+            raise RuntimeError("CUDAGraph has not been captured yet")
+        _core.check(_core.lib.colure_graph_launch(self._handle), "graph_launch")
+
+    def destroy(self) -> None:
+        if self._handle != 0:
+            handle = self._handle
+            self._handle = 0
+            try:
+                _core.lib.colure_graph_destroy(handle)
+            except Exception:
+                pass
+
+    def __del__(self):
+        self.destroy()
+
+
 class _CudaNamespace:
+    CUDAGraph = CUDAGraph
+
+    @staticmethod
+    def capture_step(fn, warmup: int = 2) -> CUDAGraph:
+        for _ in range(warmup):
+            fn()
+        _core.synchronize()
+        g = CUDAGraph()
+        with g:
+            fn()
+        return g
+
     @staticmethod
     def device_info() -> dict:
         return _core.device_info()
@@ -136,6 +200,8 @@ __all__ = [
     "split_gate_up",
     "split_qkv_rope",
     "swiglu_packed",
+    "conv2d",
+    "CUDAGraph",
     "layernorm",
     "save",
     "load",

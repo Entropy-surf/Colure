@@ -8,7 +8,7 @@ import colure
 
 def _cmd_info() -> None:
     info = colure.cuda.device_info()
-    print(f"Colure {getattr(colure, '__version__', '1.0.0')}")
+    print(f"Colure {getattr(colure, '__version__', '1.1.0')}")
     print(f"  Active backend: {colure.get_device()}")
     print(f"  Device:         {info['name']}")
     print(f"  CC:             {info['compute_capability'][0]}.{info['compute_capability'][1]}")
@@ -29,6 +29,7 @@ def _cmd_bench() -> None:
     b.bench_householder_deltanet()
     b.bench_long_context_wy_vs_sdpa()
     b.bench_dynamic_jit_fusion()
+    b.bench_conv2d()
 
 
 def _cmd_demo() -> None:

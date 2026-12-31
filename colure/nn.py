@@ -10,6 +10,7 @@ from .checkpoint import checkpoint
 from .tensor import (
     Parameter,
     Tensor,
+    conv2d,
     embedding,
     flash_attention,
     fused_cross_entropy,
@@ -492,7 +493,7 @@ class Sequential(Module):
 
 
 class Conv2d(Module):
-    """2D Convolution powered by Colure's Tensor-Core Linear GEMM (im2col + GEMM)."""
+    """Native GPU/CPU 2D Convolution powered by im2col + Tensor-Core GEMM + zero-atomic col2im backward."""
 
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, bias: bool = True):
         self.in_channels = in_channels
@@ -505,24 +506,7 @@ class Conv2d(Module):
         self.bias = Parameter(Tensor.zeros((out_channels,))) if bias else None
 
     def __call__(self, x: Tensor) -> Tensor:
-        # x: [B, C, H, W] -> im2col [B * H_out * W_out, C*k*k] -> Tensor-Core GEMM -> [B, out_C, H_out, W_out]
-        x_np = x.numpy()
-        B, C, H, W = x_np.shape
-        if self.padding > 0:
-            x_np = np.pad(x_np, ((0, 0), (0, 0), (self.padding, self.padding), (self.padding, self.padding)))
-        Hp, Wp = x_np.shape[2], x_np.shape[3]
-        Ho = (Hp - self.k) // self.stride + 1
-        Wo = (Wp - self.k) // self.stride + 1
-        cols = np.empty((B, Ho, Wo, C, self.k, self.k), dtype=np.float32)
-        for i in range(self.k):
-            i_max = i + self.stride * Ho
-            for j in range(self.k):
-                j_max = j + self.stride * Wo
-                cols[:, :, :, :, i, j] = x_np[:, :, i:i_max:self.stride, j:j_max:self.stride].transpose(0, 2, 3, 1)
-        cols_2d = Tensor.from_numpy(cols.reshape(B * Ho * Wo, C * self.k * self.k))
-        out_2d = linear(cols_2d, self.weight, self.bias)
-        out_np = out_2d.numpy().reshape(B, Ho, Wo, self.out_channels).transpose(0, 3, 1, 2)
-        return Tensor.from_numpy(np.ascontiguousarray(out_np))
+        return conv2d(x, self.weight, self.bias, stride=self.stride, padding=self.padding, kH=self.k, kW=self.k)
 
 
 def mse_loss(pred: Tensor, target: Tensor) -> Tensor:

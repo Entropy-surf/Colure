@@ -353,6 +353,25 @@ def test_portable_cpu_backend():
             torch.tensor(b_np, device="cuda"),
         ).cpu().numpy()
         assert_close(out_cpu, ref_dn, atol=1e-5, name="cpu.householder_deltanet")
+
+        # Full end-to-end LLM training + INT4 quantization + generation 100% ON CPU!
+        cpu_llm = colure.nn.ColureLLM(vocab_size=64, dim=64, n_layers=2, n_heads=2, arch="flash")
+        cpu_opt = colure.optim.AdamW(cpu_llm.parameters(), lr=5e-3)
+        x_c = np.random.randint(0, 64, size=(2, 16), dtype=np.int32)
+        y_c = np.roll(x_c, -1, axis=1)
+        xt_c, yt_c = colure.Tensor.from_numpy(x_c), colure.Tensor.from_numpy(y_c)
+        _, l0 = cpu_llm(xt_c, yt_c)
+        l0_v = l0.item()
+        for _ in range(6):
+            _, closs = cpu_llm(xt_c, yt_c)
+            closs.backward()
+            cpu_opt.step(zero_grad=True)
+        _, l1 = cpu_llm(xt_c, yt_c)
+        assert l1.item() < l0_v, f"CPU LLM loss did not decrease: {l0_v} -> {l1.item()}"
+        qst = colure.quant.quantize_model(cpu_llm, bits=4, group_size=64)
+        gen = cpu_llm.generate([1, 2, 3], max_new_tokens=4, use_cache=False)
+        assert len(gen) == 7
+        print(f"  [PASS] {'cpu.full_llm_train_quant_gen':<35s} loss {l0_v:.3f} -> {l1.item():.3f}, {qst['compression_ratio']:.2f}x INT4")
     finally:
         colure.set_device("cuda")
 

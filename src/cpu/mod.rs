@@ -519,6 +519,515 @@ pub fn quantize_int4_groupwise(
     });
 }
 
+// ---- Complete CPU Backend Ops for Full Zero-CUDA Training & Inference ----
+
+pub fn add_f32(a_p: u64, b_p: u64, out_p: u64, n: usize) {
+    let (aa, ba, oa) = (a_p as usize, b_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (a, b, o) = (aa as *const f32, ba as *const f32, oa as *mut f32);
+        for i in start..end {
+            *o.add(i) = *a.add(i) + *b.add(i);
+        }
+    });
+}
+
+pub fn sub_f32(a_p: u64, b_p: u64, out_p: u64, n: usize) {
+    let (aa, ba, oa) = (a_p as usize, b_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (a, b, o) = (aa as *const f32, ba as *const f32, oa as *mut f32);
+        for i in start..end {
+            *o.add(i) = *a.add(i) - *b.add(i);
+        }
+    });
+}
+
+pub fn mul_f32(a_p: u64, b_p: u64, out_p: u64, n: usize) {
+    let (aa, ba, oa) = (a_p as usize, b_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (a, b, o) = (aa as *const f32, ba as *const f32, oa as *mut f32);
+        for i in start..end {
+            *o.add(i) = *a.add(i) * *b.add(i);
+        }
+    });
+}
+
+pub fn axpy_f32(y_p: u64, x_p: u64, alpha: f32, n: usize) {
+    let (ya, xa) = (y_p as usize, x_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (y, x) = (ya as *mut f32, xa as *const f32);
+        for i in start..end {
+            *y.add(i) += alpha * *x.add(i);
+        }
+    });
+}
+
+pub fn unary_fwd(op_id: i32, x_p: u64, out_p: u64, n: usize) {
+    let (xa, oa) = (x_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (x, o) = (xa as *const f32, oa as *mut f32);
+        for i in start..end {
+            let v = *x.add(i);
+            *o.add(i) = match op_id {
+                0 => v / (1.0 + (-v).exp()),
+                1 => 0.5 * v * (1.0 + (0.797_884_6 * (v + 0.044_715 * v * v * v)).tanh()),
+                2 => v.max(0.0),
+                3 => 1.0 / (1.0 + (-v).exp()),
+                4 => 2.0 / (1.0 + (-v).exp()),
+                _ => v,
+            };
+        }
+    });
+}
+
+pub fn unary_bwd(op_id: i32, dy_p: u64, x_p: u64, dx_p: u64, n: usize) {
+    let (dya, xa, dxa) = (dy_p as usize, x_p as usize, dx_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (dy, x, dx) = (dya as *const f32, xa as *const f32, dxa as *mut f32);
+        for i in start..end {
+            let g = *dy.add(i);
+            let v = *x.add(i);
+            *dx.add(i) = match op_id {
+                0 => {
+                    let s = 1.0 / (1.0 + (-v).exp());
+                    g * s * (1.0 + v * (1.0 - s))
+                }
+                1 => {
+                    let k = 0.797_884_6f32;
+                    let u = k * (v + 0.044_715 * v * v * v);
+                    let t = u.tanh();
+                    let du = k * (1.0 + 3.0 * 0.044_715 * v * v);
+                    g * (0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * du)
+                }
+                2 => {
+                    if v > 0.0 {
+                        g
+                    } else {
+                        0.0
+                    }
+                }
+                3 => {
+                    let s = 1.0 / (1.0 + (-v).exp());
+                    g * s * (1.0 - s)
+                }
+                4 => {
+                    let s = 1.0 / (1.0 + (-v).exp());
+                    g * 2.0 * s * (1.0 - s)
+                }
+                _ => g,
+            };
+        }
+    });
+}
+
+pub fn add_bias(y_p: u64, bias_p: u64, n: usize, d: usize) {
+    let (ya, ba) = (y_p as usize, bias_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (y, b) = (ya as *mut f32, ba as *const f32);
+        for r in start..end {
+            let row = y.add(r * d);
+            for c in 0..d {
+                *row.add(c) += *b.add(c);
+            }
+        }
+    });
+}
+
+pub fn sum_rows(x_p: u64, out_p: u64, n: usize, d: usize) {
+    let (xa, oa) = (x_p as usize, out_p as usize);
+    parallel_for(d, |start, end| unsafe {
+        let (x, o) = (xa as *const f32, oa as *mut f32);
+        for c in start..end {
+            let mut s = 0.0f32;
+            for r in 0..n {
+                s += *x.add(r * d + c);
+            }
+            *o.add(c) = s;
+        }
+    });
+}
+
+pub fn embedding_fwd(idx_p: u64, w_p: u64, out_p: u64, n: usize, d: usize) {
+    let (ia, wa, oa) = (idx_p as usize, w_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (idx, w, o) = (ia as *const i32, wa as *const f32, oa as *mut f32);
+        for r in start..end {
+            let tok = *idx.add(r) as usize;
+            std::ptr::copy_nonoverlapping(w.add(tok * d), o.add(r * d), d);
+        }
+    });
+}
+
+pub fn embedding_bwd(idx_p: u64, dout_p: u64, dw_p: u64, n: usize, d: usize) {
+    unsafe {
+        let (idx, dout, dw) = (idx_p as *const i32, dout_p as *const f32, dw_p as *mut f32);
+        for r in 0..n {
+            let tok = *idx.add(r) as usize;
+            let dst = dw.add(tok * d);
+            let src = dout.add(r * d);
+            for c in 0..d {
+                *dst.add(c) += *src.add(c);
+            }
+        }
+    }
+}
+
+pub fn fused_cross_entropy(
+    logits_p: u64,
+    targets_p: u64,
+    losses_p: u64,
+    dlogits_p: u64,
+    n: usize,
+    v: usize,
+    grad_scale: f32,
+) {
+    let (la, ta, loa, dla) = (
+        logits_p as usize,
+        targets_p as usize,
+        losses_p as usize,
+        dlogits_p as usize,
+    );
+    parallel_for(n, |start, end| unsafe {
+        let logits = la as *const f32;
+        let targets = ta as *const i32;
+        let losses = loa as *mut f32;
+        let dlogits = dla as *mut f32;
+        for row in start..end {
+            let x = logits.add(row * v);
+            let tgt = *targets.add(row);
+            let mut max_v = f32::NEG_INFINITY;
+            for i in 0..v {
+                let val = *x.add(i);
+                if val > max_v {
+                    max_v = val;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for i in 0..v {
+                sum_exp += (*x.add(i) - max_v).exp();
+            }
+            if tgt >= 0 && (tgt as usize) < v {
+                *losses.add(row) = (max_v + (sum_exp + 1e-12).ln()) - *x.add(tgt as usize);
+            } else {
+                *losses.add(row) = 0.0;
+            }
+            if !dlogits.is_null() {
+                let dx = dlogits.add(row * v);
+                let inv_s = 1.0 / (sum_exp + 1e-12);
+                let sc = if tgt >= 0 && (tgt as usize) < v {
+                    grad_scale
+                } else {
+                    0.0
+                };
+                for i in 0..v {
+                    let p = (*x.add(i) - max_v).exp() * inv_s;
+                    let g = if i as i32 == tgt { p - 1.0 } else { p };
+                    *dx.add(i) = g * sc;
+                }
+            }
+        }
+    });
+}
+
+pub fn flash_attn_fwd(
+    q_p: u64,
+    k_p: u64,
+    v_p: u64,
+    o_p: u64,
+    l_p: u64,
+    b: usize,
+    t: usize,
+    h: usize,
+    d: usize,
+    scale: f32,
+    causal: bool,
+) {
+    let (qa, ka, va, oa, la) = (
+        q_p as usize,
+        k_p as usize,
+        v_p as usize,
+        o_p as usize,
+        l_p as usize,
+    );
+    parallel_for(b * h, |start, end| unsafe {
+        let (q, k, v, o, l) = (
+            qa as *const f32,
+            ka as *const f32,
+            va as *const f32,
+            oa as *mut f32,
+            la as *mut f32,
+        );
+        let stride_t = h * d;
+        let mut o_acc = vec![0.0f32; d];
+        for bh in start..end {
+            let bi = bh / h;
+            let hi = bh % h;
+            let base = bi * t * stride_t + hi * d;
+            for qp in 0..t {
+                let q_ptr = q.add(base + qp * stride_t);
+                let o_ptr = o.add(base + qp * stride_t);
+                o_acc.fill(0.0);
+                let mut m_i = -1e30f32;
+                let mut l_i = 0.0f32;
+                let k_end = if causal { qp + 1 } else { t };
+                for kp in 0..k_end {
+                    let k_ptr = k.add(base + kp * stride_t);
+                    let v_ptr = v.add(base + kp * stride_t);
+                    let mut dot = 0.0f32;
+                    for di in 0..d {
+                        dot += *q_ptr.add(di) * *k_ptr.add(di);
+                    }
+                    let sc = dot * scale;
+                    let m_new = m_i.max(sc);
+                    let alpha = (m_i - m_new).exp();
+                    let p = (sc - m_new).exp();
+                    l_i = l_i * alpha + p;
+                    m_i = m_new;
+                    for di in 0..d {
+                        o_acc[di] = o_acc[di] * alpha + p * *v_ptr.add(di);
+                    }
+                }
+                let inv_l = 1.0 / (l_i + 1e-12);
+                for di in 0..d {
+                    *o_ptr.add(di) = o_acc[di] * inv_l;
+                }
+                if !l.is_null() {
+                    *l.add(bh * t + qp) = m_i + (l_i + 1e-12).ln();
+                }
+            }
+        }
+    });
+}
+
+pub fn flash_attn_bwd(
+    q_p: u64,
+    k_p: u64,
+    v_p: u64,
+    o_p: u64,
+    do_p: u64,
+    l_p: u64,
+    dq_p: u64,
+    dk_p: u64,
+    dv_p: u64,
+    b: usize,
+    t: usize,
+    h: usize,
+    d: usize,
+    scale: f32,
+    causal: bool,
+) {
+    let (qa, ka, va, oa, doa, la, dqa, dka, dva) = (
+        q_p as usize,
+        k_p as usize,
+        v_p as usize,
+        o_p as usize,
+        do_p as usize,
+        l_p as usize,
+        dq_p as usize,
+        dk_p as usize,
+        dv_p as usize,
+    );
+    parallel_for(b * h, |start, end| unsafe {
+        let (q, k, v, o, do_t, l, dq, dk, dv) = (
+            qa as *const f32,
+            ka as *const f32,
+            va as *const f32,
+            oa as *const f32,
+            doa as *const f32,
+            la as *const f32,
+            dqa as *mut f32,
+            dka as *mut f32,
+            dva as *mut f32,
+        );
+        let stride_t = h * d;
+        for bh in start..end {
+            let bi = bh / h;
+            let hi = bh % h;
+            let base = bi * t * stride_t + hi * d;
+            for ti in 0..t {
+                for di in 0..d {
+                    *dq.add(base + ti * stride_t + di) = 0.0;
+                    *dk.add(base + ti * stride_t + di) = 0.0;
+                    *dv.add(base + ti * stride_t + di) = 0.0;
+                }
+            }
+            for qp in 0..t {
+                let q_ptr = q.add(base + qp * stride_t);
+                let o_ptr = o.add(base + qp * stride_t);
+                let do_ptr = do_t.add(base + qp * stride_t);
+                let dq_ptr = dq.add(base + qp * stride_t);
+                let mut di_val = 0.0f32;
+                for di in 0..d {
+                    di_val += *do_ptr.add(di) * *o_ptr.add(di);
+                }
+                let lse = *l.add(bh * t + qp);
+                let k_end = if causal { qp + 1 } else { t };
+                for kp in 0..k_end {
+                    let k_ptr = k.add(base + kp * stride_t);
+                    let v_ptr = v.add(base + kp * stride_t);
+                    let dk_ptr = dk.add(base + kp * stride_t);
+                    let dv_ptr = dv.add(base + kp * stride_t);
+                    let mut dot_qk = 0.0f32;
+                    let mut dot_dov = 0.0f32;
+                    for di in 0..d {
+                        dot_qk += *q_ptr.add(di) * *k_ptr.add(di);
+                        dot_dov += *do_ptr.add(di) * *v_ptr.add(di);
+                    }
+                    let p = (dot_qk * scale - lse).exp();
+                    let ds = p * (dot_dov - di_val) * scale;
+                    for di in 0..d {
+                        *dq_ptr.add(di) += ds * *k_ptr.add(di);
+                        *dk_ptr.add(di) += ds * *q_ptr.add(di);
+                        *dv_ptr.add(di) += p * *do_ptr.add(di);
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn fused_adamw(
+    param_p: u64,
+    grad_p: u64,
+    m_p: u64,
+    v_p: u64,
+    n: usize,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    grad_scale: f32,
+    zero_grad: bool,
+) {
+    let (pa, ga, ma, va) = (
+        param_p as usize,
+        grad_p as usize,
+        m_p as usize,
+        v_p as usize,
+    );
+    parallel_for(n, |start, end| unsafe {
+        let (p, gr, m, v) = (
+            pa as *mut f32,
+            ga as *mut f32,
+            ma as *mut f32,
+            va as *mut f32,
+        );
+        for i in start..end {
+            let g = *gr.add(i) * grad_scale;
+            let mi = beta1 * *m.add(i) + (1.0 - beta1) * g;
+            let vi = beta2 * *v.add(i) + (1.0 - beta2) * g * g;
+            *m.add(i) = mi;
+            *v.add(i) = vi;
+            let mh = mi * inv_bc1;
+            let vh = vi * inv_bc2;
+            *p.add(i) = *p.add(i) * (1.0 - lr * wd) - lr * mh / (vh.sqrt() + eps);
+            if zero_grad {
+                *gr.add(i) = 0.0;
+            }
+        }
+    });
+}
+
+pub fn permute_bthd_bhtd(
+    src_p: u64,
+    dst_p: u64,
+    b: usize,
+    t: usize,
+    h: usize,
+    d: usize,
+    inverse: bool,
+) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    let total = b * t * h;
+    parallel_for(total, |start, end| unsafe {
+        let (src, dst) = (sa as *const f32, da as *mut f32);
+        for idx in start..end {
+            if !inverse {
+                let hi = idx % h;
+                let bt = idx / h;
+                let ti = bt % t;
+                let bi = bt / t;
+                let dst_i = ((bi * h + hi) * t + ti) * d;
+                std::ptr::copy_nonoverlapping(src.add(idx * d), dst.add(dst_i), d);
+            } else {
+                let ti = idx % t;
+                let bh = idx / t;
+                let hi = bh % h;
+                let bi = bh / h;
+                let dst_i = ((bi * t + ti) * h + hi) * d;
+                std::ptr::copy_nonoverlapping(src.add(idx * d), dst.add(dst_i), d);
+            }
+        }
+    });
+}
+
+pub fn quantize_int8_rowwise(w_p: u64, wq_p: u64, sc_p: u64, n: usize, k: usize) {
+    let (wa, qa, sa) = (w_p as usize, wq_p as usize, sc_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let (w, wq, sc) = (wa as *const f32, qa as *mut i8, sa as *mut f32);
+        for row in start..end {
+            let wr = w.add(row * k);
+            let qr = wq.add(row * k);
+            let mut mx = 0.0f32;
+            for i in 0..k {
+                let v = (*wr.add(i)).abs();
+                if v > mx {
+                    mx = v;
+                }
+            }
+            let s = (mx / 127.0).max(1e-8);
+            *sc.add(row) = s;
+            let inv_s = 1.0 / s;
+            for i in 0..k {
+                *qr.add(i) = (*wr.add(i) * inv_s).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    });
+}
+
+pub fn fused_int8_gemm(
+    x_p: u64,
+    wq_p: u64,
+    sc_p: u64,
+    bias_p: u64,
+    y_p: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let (xa, wa, sa, ba, ya) = (
+        x_p as usize,
+        wq_p as usize,
+        sc_p as usize,
+        bias_p as usize,
+        y_p as usize,
+    );
+    parallel_for(n, |start, end| unsafe {
+        let (x, wq, sc, bias, y) = (
+            xa as *const f32,
+            wa as *const i8,
+            sa as *const f32,
+            ba as *const f32,
+            ya as *mut f32,
+        );
+        for rn in start..end {
+            let wr = wq.add(rn * k);
+            let s = *sc.add(rn);
+            let bv = if !bias.is_null() { *bias.add(rn) } else { 0.0 };
+            for rm in 0..m {
+                let xr = x.add(rm * k);
+                let mut acc = 0.0f32;
+                for i in 0..k {
+                    acc += *xr.add(i) * (*wr.add(i) as f32);
+                }
+                *y.add(rm * n + rn) = acc * s + bv;
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

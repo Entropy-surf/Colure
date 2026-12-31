@@ -968,6 +968,212 @@ extern "C" __global__ void causal_softmax_bwd_f32(
         dp_row[k] = 0.0f;
     }
 }
+
+// ============================================================================
+// 11. Fused QKV & Gate/Up Split / Concat Kernels (for Fused Projections)
+// ============================================================================
+extern "C" __global__ void split_3_f32(
+    const float* __restrict__ src,
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    float* __restrict__ o2,
+    int N, int D
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * D;
+    if (idx >= total) return;
+    int row = idx / D;
+    int col = idx % D;
+    long long base = (long long)row * 3 * D + col;
+    o0[idx] = src[base];
+    o1[idx] = src[base + D];
+    o2[idx] = src[base + 2 * D];
+}
+
+extern "C" __global__ void concat_3_f32(
+    const float* __restrict__ i0,
+    const float* __restrict__ i1,
+    const float* __restrict__ i2,
+    float* __restrict__ dst,
+    int N, int D
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * D;
+    if (idx >= total) return;
+    int row = idx / D;
+    int col = idx % D;
+    long long base = (long long)row * 3 * D + col;
+    dst[base]         = i0[idx];
+    dst[base + D]     = i1[idx];
+    dst[base + 2 * D] = i2[idx];
+}
+
+extern "C" __global__ void split_2_f32(
+    const float* __restrict__ src,
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    int N, int D
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * D;
+    if (idx >= total) return;
+    int row = idx / D;
+    int col = idx % D;
+    long long base = (long long)row * 2 * D + col;
+    o0[idx] = src[base];
+    o1[idx] = src[base + D];
+}
+
+extern "C" __global__ void concat_2_f32(
+    const float* __restrict__ i0,
+    const float* __restrict__ i1,
+    float* __restrict__ dst,
+    int N, int D
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * D;
+    if (idx >= total) return;
+    int row = idx / D;
+    int col = idx % D;
+    long long base = (long long)row * 2 * D + col;
+    dst[base]     = i0[idx];
+    dst[base + D] = i1[idx];
+}
+
+// ============================================================================
+// 12. Super-Fused Packed SwiGLU & Split-QKV + RoPE Kernels
+// ============================================================================
+extern "C" __global__ void swiglu_packed_fwd_f32(
+    const float* __restrict__ gu,
+    float* __restrict__ out,
+    int N, int H
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * H;
+    if (idx >= total) return;
+    int row = idx / H;
+    int col = idx % H;
+    long long base = (long long)row * 2 * H + col;
+    float g = gu[base];
+    float u = gu[base + H];
+    float sig = 1.0f / (1.0f + __expf(-g));
+    out[idx] = (g * sig) * u;
+}
+
+extern "C" __global__ void swiglu_packed_bwd_f32(
+    const float* __restrict__ dout,
+    const float* __restrict__ gu,
+    float* __restrict__ dgu,
+    int N, int H
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * H;
+    if (idx >= total) return;
+    int row = idx / H;
+    int col = idx % H;
+    long long base = (long long)row * 2 * H + col;
+    float dy = dout[idx];
+    float g = gu[base];
+    float u = gu[base + H];
+    float sig = 1.0f / (1.0f + __expf(-g));
+    float silu_g = g * sig;
+    float dsilu_dg = sig * (1.0f + g * (1.0f - sig));
+    dgu[base]     = dy * u * dsilu_dg;
+    dgu[base + H] = dy * silu_g;
+}
+
+extern "C" __global__ void split_qkv_rope_f32(
+    const float* __restrict__ qkv,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    int B, int T, int H, int hd,
+    int pos_offset,
+    float theta_base
+) {
+    int half_d = hd >> 1;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)B * T * H * half_d;
+    if (idx >= total) return;
+
+    int d = idx % half_d;
+    long long tmp = idx / half_d;
+    int h = tmp % H;
+    tmp /= H;
+    int t = tmp % T;
+    int b = tmp / T;
+
+    long long bt = (long long)b * T + t;
+    int D = H * hd;
+    long long row_base = bt * (3LL * D) + (long long)h * hd;
+    long long out_base = (bt * H + h) * hd;
+
+    float pos = (float)(t + pos_offset);
+    float freq = powf(theta_base, -2.0f * (float)d / (float)hd);
+    float angle = pos * freq;
+    float s, c;
+    __sincosf(angle, &s, &c);
+
+    float q0 = qkv[row_base + d];
+    float q1 = qkv[row_base + d + half_d];
+    q_out[out_base + d]          = q0 * c - q1 * s;
+    q_out[out_base + d + half_d] = q0 * s + q1 * c;
+
+    float k0 = qkv[row_base + D + d];
+    float k1 = qkv[row_base + D + d + half_d];
+    k_out[out_base + d]          = k0 * c - k1 * s;
+    k_out[out_base + d + half_d] = k0 * s + k1 * c;
+
+    v_out[out_base + d]          = qkv[row_base + 2LL * D + d];
+    v_out[out_base + d + half_d] = qkv[row_base + 2LL * D + d + half_d];
+}
+
+extern "C" __global__ void concat_qkv_rope_bwd_f32(
+    const float* __restrict__ dq,
+    const float* __restrict__ dk,
+    const float* __restrict__ dv,
+    float* __restrict__ dqkv,
+    int B, int T, int H, int hd,
+    int pos_offset,
+    float theta_base
+) {
+    int half_d = hd >> 1;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)B * T * H * half_d;
+    if (idx >= total) return;
+
+    int d = idx % half_d;
+    long long tmp = idx / half_d;
+    int h = tmp % H;
+    tmp /= H;
+    int t = tmp % T;
+    int b = tmp / T;
+
+    long long bt = (long long)b * T + t;
+    int D = H * hd;
+    long long row_base = bt * (3LL * D) + (long long)h * hd;
+    long long out_base = (bt * H + h) * hd;
+
+    float pos = (float)(t + pos_offset);
+    float freq = powf(theta_base, -2.0f * (float)d / (float)hd);
+    float angle = pos * freq;
+    float s, c;
+    __sincosf(angle, &s, &c);
+    s = -s;
+
+    float dq0 = dq[out_base + d];
+    float dq1 = dq[out_base + d + half_d];
+    dqkv[row_base + d]          = dq0 * c - dq1 * s;
+    dqkv[row_base + d + half_d] = dq0 * s + dq1 * c;
+
+    float dk0 = dk[out_base + d];
+    float dk1 = dk[out_base + d + half_d];
+    dqkv[row_base + D + d]          = dk0 * c - dk1 * s;
+    dqkv[row_base + D + d + half_d] = dk0 * s + dk1 * c;
+
+    dqkv[row_base + 2LL * D + d]          = dv[out_base + d];
+    dqkv[row_base + 2LL * D + d + half_d] = dv[out_base + d + half_d];
+}
 "#;
 
 pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
@@ -991,4 +1197,12 @@ pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
     "layernorm_bwd_f32",
     "causal_softmax_inplace_f32",
     "causal_softmax_bwd_f32",
+    "split_3_f32",
+    "concat_3_f32",
+    "split_2_f32",
+    "concat_2_f32",
+    "swiglu_packed_fwd_f32",
+    "swiglu_packed_bwd_f32",
+    "split_qkv_rope_f32",
+    "concat_qkv_rope_bwd_f32",
 ];

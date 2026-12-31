@@ -1144,6 +1144,210 @@ pub fn layernorm_bwd(
     }
 }
 
+pub fn split_3_f32(src_p: u64, o0_p: u64, o1_p: u64, o2_p: u64, n: usize, d: usize) {
+    let (sa, a0, a1, a2) = (src_p as usize, o0_p as usize, o1_p as usize, o2_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let src = sa as *const f32;
+        let o0 = a0 as *mut f32;
+        let o1 = a1 as *mut f32;
+        let o2 = a2 as *mut f32;
+        for r in start..end {
+            let base = src.add(r * 3 * d);
+            std::ptr::copy_nonoverlapping(base, o0.add(r * d), d);
+            std::ptr::copy_nonoverlapping(base.add(d), o1.add(r * d), d);
+            std::ptr::copy_nonoverlapping(base.add(2 * d), o2.add(r * d), d);
+        }
+    });
+}
+
+pub fn concat_3_f32(i0_p: u64, i1_p: u64, i2_p: u64, dst_p: u64, n: usize, d: usize) {
+    let (a0, a1, a2, da) = (i0_p as usize, i1_p as usize, i2_p as usize, dst_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let i0 = a0 as *const f32;
+        let i1 = a1 as *const f32;
+        let i2 = a2 as *const f32;
+        let dst = da as *mut f32;
+        for r in start..end {
+            let base = dst.add(r * 3 * d);
+            std::ptr::copy_nonoverlapping(i0.add(r * d), base, d);
+            std::ptr::copy_nonoverlapping(i1.add(r * d), base.add(d), d);
+            std::ptr::copy_nonoverlapping(i2.add(r * d), base.add(2 * d), d);
+        }
+    });
+}
+
+pub fn split_2_f32(src_p: u64, o0_p: u64, o1_p: u64, n: usize, d: usize) {
+    let (sa, a0, a1) = (src_p as usize, o0_p as usize, o1_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let src = sa as *const f32;
+        let o0 = a0 as *mut f32;
+        let o1 = a1 as *mut f32;
+        for r in start..end {
+            let base = src.add(r * 2 * d);
+            std::ptr::copy_nonoverlapping(base, o0.add(r * d), d);
+            std::ptr::copy_nonoverlapping(base.add(d), o1.add(r * d), d);
+        }
+    });
+}
+
+pub fn concat_2_f32(i0_p: u64, i1_p: u64, dst_p: u64, n: usize, d: usize) {
+    let (a0, a1, da) = (i0_p as usize, i1_p as usize, dst_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let i0 = a0 as *const f32;
+        let i1 = a1 as *const f32;
+        let dst = da as *mut f32;
+        for r in start..end {
+            let base = dst.add(r * 2 * d);
+            std::ptr::copy_nonoverlapping(i0.add(r * d), base, d);
+            std::ptr::copy_nonoverlapping(i1.add(r * d), base.add(d), d);
+        }
+    });
+}
+
+pub fn swiglu_packed_fwd(gu_p: u64, out_p: u64, n: usize, h: usize) {
+    let (ga, oa) = (gu_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let gu = ga as *const f32;
+        let out = oa as *mut f32;
+        for r in start..end {
+            let base = gu.add(r * 2 * h);
+            let o_row = out.add(r * h);
+            for col in 0..h {
+                let g = *base.add(col);
+                let u = *base.add(col + h);
+                let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                *o_row.add(col) = (g * sig) * u;
+            }
+        }
+    });
+}
+
+pub fn swiglu_packed_bwd(dout_p: u64, gu_p: u64, dgu_p: u64, n: usize, h: usize) {
+    let (doa, ga, dga) = (dout_p as usize, gu_p as usize, dgu_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let dout = doa as *const f32;
+        let gu = ga as *const f32;
+        let dgu = dga as *mut f32;
+        for r in start..end {
+            let dy_row = dout.add(r * h);
+            let base = gu.add(r * 2 * h);
+            let dbase = dgu.add(r * 2 * h);
+            for col in 0..h {
+                let dy = *dy_row.add(col);
+                let g = *base.add(col);
+                let u = *base.add(col + h);
+                let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                let silu_g = g * sig;
+                let dsilu_dg = sig * (1.0f32 + g * (1.0f32 - sig));
+                *dbase.add(col) = dy * u * dsilu_dg;
+                *dbase.add(col + h) = dy * silu_g;
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv_rope(
+    qkv_p: u64,
+    q_p: u64,
+    k_p: u64,
+    v_p: u64,
+    b: usize,
+    t: usize,
+    h: usize,
+    hd: usize,
+    pos_offset: usize,
+    theta_base: f32,
+) {
+    let (src_a, qa, ka, va) = (qkv_p as usize, q_p as usize, k_p as usize, v_p as usize);
+    let half_d = hd >> 1;
+    let d_total = h * hd;
+    parallel_for(b * t, |start, end| unsafe {
+        let qkv = src_a as *const f32;
+        let q_out = qa as *mut f32;
+        let k_out = ka as *mut f32;
+        let v_out = va as *mut f32;
+        for bt in start..end {
+            let ti = bt % t;
+            let pos = (ti + pos_offset) as f32;
+            for hi in 0..h {
+                let row_base = bt * 3 * d_total + hi * hd;
+                let out_base = (bt * h + hi) * hd;
+                for d in 0..half_d {
+                    let freq = theta_base.powf(-2.0f32 * (d as f32) / (hd as f32));
+                    let angle = pos * freq;
+                    let (s, c) = angle.sin_cos();
+
+                    let q0 = *qkv.add(row_base + d);
+                    let q1 = *qkv.add(row_base + d + half_d);
+                    *q_out.add(out_base + d) = q0 * c - q1 * s;
+                    *q_out.add(out_base + d + half_d) = q0 * s + q1 * c;
+
+                    let k0 = *qkv.add(row_base + d_total + d);
+                    let k1 = *qkv.add(row_base + d_total + d + half_d);
+                    *k_out.add(out_base + d) = k0 * c - k1 * s;
+                    *k_out.add(out_base + d + half_d) = k0 * s + k1 * c;
+
+                    *v_out.add(out_base + d) = *qkv.add(row_base + 2 * d_total + d);
+                    *v_out.add(out_base + d + half_d) =
+                        *qkv.add(row_base + 2 * d_total + d + half_d);
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn concat_qkv_rope_bwd(
+    dq_p: u64,
+    dk_p: u64,
+    dv_p: u64,
+    dqkv_p: u64,
+    b: usize,
+    t: usize,
+    h: usize,
+    hd: usize,
+    pos_offset: usize,
+    theta_base: f32,
+) {
+    let (dqa, dka, dva, dst_a) = (dq_p as usize, dk_p as usize, dv_p as usize, dqkv_p as usize);
+    let half_d = hd >> 1;
+    let d_total = h * hd;
+    parallel_for(b * t, |start, end| unsafe {
+        let dq = dqa as *const f32;
+        let dk = dka as *const f32;
+        let dv = dva as *const f32;
+        let dqkv = dst_a as *mut f32;
+        for bt in start..end {
+            let ti = bt % t;
+            let pos = (ti + pos_offset) as f32;
+            for hi in 0..h {
+                let row_base = bt * 3 * d_total + hi * hd;
+                let out_base = (bt * h + hi) * hd;
+                for d in 0..half_d {
+                    let freq = theta_base.powf(-2.0f32 * (d as f32) / (hd as f32));
+                    let angle = pos * freq;
+                    let (mut s, c) = angle.sin_cos();
+                    s = -s;
+
+                    let dq0 = *dq.add(out_base + d);
+                    let dq1 = *dq.add(out_base + d + half_d);
+                    *dqkv.add(row_base + d) = dq0 * c - dq1 * s;
+                    *dqkv.add(row_base + d + half_d) = dq0 * s + dq1 * c;
+
+                    let dk0 = *dk.add(out_base + d);
+                    let dk1 = *dk.add(out_base + d + half_d);
+                    *dqkv.add(row_base + d_total + d) = dk0 * c - dk1 * s;
+                    *dqkv.add(row_base + d_total + d + half_d) = dk0 * s + dk1 * c;
+
+                    *dqkv.add(row_base + 2 * d_total + d) = *dv.add(out_base + d);
+                    *dqkv.add(row_base + 2 * d_total + d + half_d) = *dv.add(out_base + d + half_d);
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

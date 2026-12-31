@@ -116,10 +116,10 @@ def bench_fused_ops():
     xt = torch.tensor(x_np, device="cuda")
     wt = torch.tensor(w_np, device="cuda")
     torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    for _ in range(5):
+    for _ in range(10):
         _ = xt * torch.rsqrt(xt.pow(2).mean(-1, keepdim=True) + 1e-6) * wt
     torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     for _ in range(50):
         yt = xt * torch.rsqrt(xt.pow(2).mean(-1, keepdim=True) + 1e-6) * wt

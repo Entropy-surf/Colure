@@ -20,7 +20,11 @@ from .tensor import (
     permute_bthd_bhtd,
     rmsnorm,
     rope,
+    split_gate_up,
+    split_qkv,
+    split_qkv_rope,
     swiglu,
+    swiglu_packed,
 )
 
 
@@ -102,16 +106,17 @@ class LayerNorm(Module):
 
 class SwiGLU(Module):
     def __init__(self, dim: int, hidden_dim: int):
-        self.w_gate = Linear(dim, hidden_dim, bias=False)
-        self.w_up = Linear(dim, hidden_dim, bias=False)
+        self.dim = dim
+        self.hidden_dim = hidden_dim
+        self.w_gate_up = Linear(dim, 2 * hidden_dim, bias=False)
         self.w_down = Linear(hidden_dim, dim, bias=False)
 
     def __call__(self, x: Tensor) -> Tensor:
-        return self.w_down(swiglu(self.w_gate(x), self.w_up(x)))
+        return self.w_down(swiglu_packed(self.w_gate_up(x)))
 
 
 class FlashCausalAttention(Module):
-    """Multi-Head Causal Self-Attention with Fused RoPE & O(T)-VRAM FlashAttention."""
+    """Multi-Head Causal Self-Attention with Fused QKV, Fused RoPE & Tensor-Core FlashAttention."""
 
     def __init__(self, dim: int, n_heads: int, rope_theta: float = 10000.0):
         assert dim % n_heads == 0
@@ -120,19 +125,20 @@ class FlashCausalAttention(Module):
         self.head_dim = dim // n_heads
         self.rope_theta = rope_theta
 
-        self.wq = Linear(dim, dim, bias=False)
-        self.wk = Linear(dim, dim, bias=False)
-        self.wv = Linear(dim, dim, bias=False)
+        self.wqkv = Linear(dim, 3 * dim, bias=False)
         self.wo = Linear(dim, dim, bias=False)
 
     def __call__(self, x: Tensor, pos_offset: int = 0, cache: Optional[dict] = None) -> Tensor:
         B, T, D = x.shape
-        q = self.wq(x).view(B, T, self.n_heads, self.head_dim)
-        k = self.wk(x).view(B, T, self.n_heads, self.head_dim)
-        v = self.wv(x).view(B, T, self.n_heads, self.head_dim)
-
-        q = rope(q, pos_offset=pos_offset, theta_base=self.rope_theta)
-        k = rope(k, pos_offset=pos_offset, theta_base=self.rope_theta)
+        qkv = self.wqkv(x)
+        q, k, v = split_qkv_rope(
+            qkv,
+            self.n_heads,
+            self.head_dim,
+            pos_offset=pos_offset,
+            theta_base=self.rope_theta,
+            release_input=True,
+        )
 
         if cache is not None:
             max_t = cache["max_t"]
@@ -380,6 +386,99 @@ class ColureLLM(Module):
                 next_tok = self._sample_next_token(logits, tokens, temperature, top_k, top_p, repetition_penalty)
                 tokens.append(next_tok)
         return tokens
+
+    # ---- Ergonomic High-Level API ----
+
+    def quantize(self, bits: int = 4, group_size: int = 64, skip_names: tuple[str, ...] = ("lm_head",)) -> dict:
+        from .quant import quantize_model
+
+        return quantize_model(self, bits=bits, group_size=group_size, skip_names=skip_names)
+
+    def apply_lora(self, rank: int = 8, alpha: float = 16.0) -> dict:
+        from .peft import apply_lora
+
+        return apply_lora(self, rank=rank, alpha=alpha)
+
+    def apply_qlora(self, rank: int = 8, alpha: float = 16.0, group_size: int = 64) -> dict:
+        from .peft import apply_qlora
+
+        return apply_qlora(self, rank=rank, alpha=alpha, group_size=group_size)
+
+    def save(self, path: str) -> int:
+        from .io import save
+
+        return save(self, path)
+
+    def load(self, path: str) -> int:
+        from .io import load
+
+        return load(self, path)
+
+    def summary(self) -> str:
+        n_params = self.num_parameters()
+        fp32_mb = n_params * 4 / (1024 ** 2)
+        int4_mb = fp32_mb / 6.4
+        mixers = [l.mixer for l in self.layers]
+        n_flash = mixers.count("flash")
+        n_dn = mixers.count("deltanet")
+        return (
+            f"ColureLLM(arch={self.arch!r}, vocab={self.vocab_size}, dim={self.dim}, "
+            f"layers={self.n_layers} [{n_dn} DeltaNet / {n_flash} FlashAttn], "
+            f"heads={self.n_heads}, ffn={self.ffn_dim}, checkpoint={self.use_checkpoint})\n"
+            f"  Parameters: {n_params:,} ({n_params/1e6:.2f}M)\n"
+            f"  Est. Weights: {fp32_mb:.2f} MB (FP32) | ~{int4_mb:.2f} MB (INT4)"
+        )
+
+    def chat(
+        self,
+        prompt: str,
+        tokenizer,
+        max_new_tokens: int = 32,
+        temperature: float = 0.7,
+        top_k: int = 20,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.05,
+        use_cache: bool = True,
+    ) -> str:
+        prompt_ids = tokenizer.encode(prompt)
+        out_ids = self.generate(
+            prompt_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            use_cache=use_cache,
+        )
+        return tokenizer.decode(out_ids)
+
+
+_LLM_PRESETS = {
+    "nano":   {"dim": 128, "n_layers": 4,  "n_heads": 4},
+    "small":  {"dim": 256, "n_layers": 6,  "n_heads": 4},
+    "medium": {"dim": 512, "n_layers": 6,  "n_heads": 8},
+    "base":   {"dim": 768, "n_layers": 12, "n_heads": 12},
+}
+
+
+def create_llm(
+    preset: str = "small",
+    vocab_size: int = 320,
+    arch: str = "hybrid",
+    use_checkpoint: bool = False,
+) -> ColureLLM:
+    """One-line factory for building ColureLLM presets ('nano', 'small', 'medium', 'base')."""
+    if preset not in _LLM_PRESETS:
+        raise ValueError(f"Unknown preset {preset!r}. Choose from: {list(_LLM_PRESETS)}")
+    cfg = _LLM_PRESETS[preset]
+    return ColureLLM(
+        vocab_size=vocab_size,
+        dim=cfg["dim"],
+        n_layers=cfg["n_layers"],
+        n_heads=cfg["n_heads"],
+        arch=arch,
+        use_checkpoint=use_checkpoint,
+    )
 
 
 class Sequential(Module):

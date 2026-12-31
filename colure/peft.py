@@ -95,7 +95,7 @@ def apply_lora(
     model: Module,
     rank: int = 8,
     alpha: float = 16.0,
-    target_names: tuple[str, ...] = ("wq", "wk", "wv", "wo", "w_gate", "w_up", "w_down"),
+    target_names: tuple[str, ...] = ("wq", "wk", "wv", "wqkv", "wo", "w_gate", "w_up", "w_gate_up", "w_down"),
 ) -> dict:
     """Freezes all model weights and injects LoRA adapters into target Linear layers."""
     total_params = model.num_parameters()
@@ -132,7 +132,7 @@ def apply_qlora(
     rank: int = 8,
     alpha: float = 16.0,
     group_size: int = 64,
-    target_names: tuple[str, ...] = ("wq", "wk", "wv", "wo", "w_gate", "w_up", "w_down"),
+    target_names: tuple[str, ...] = ("wq", "wk", "wv", "wqkv", "wo", "w_gate", "w_up", "w_gate_up", "w_down"),
 ) -> dict:
     """Quantizes target Linear layers to packed INT4 (freeing FP32 weights) and attaches FP32 LoRA adapters."""
     for p in model.parameters():

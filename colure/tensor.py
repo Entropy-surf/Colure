@@ -461,20 +461,15 @@ def swiglu(gate: Tensor, up: Tensor) -> Tensor:
 
 
 def rope(x: Tensor, pos_offset: int = 0, theta_base: float = 10000.0) -> Tensor:
-    """Fused Rotary Position Embedding on [B, T, H, D]. In-place in no_grad mode, safe out-of-place in grad mode."""
+    """Fused Rotary Position Embedding on [B, T, H, D]. Zero-copy out-of-place in grad mode, in-place in no_grad mode."""
     B, T, H, D = x.shape
     req = x.requires_grad and _GRAD_ENABLED
-    if req:
-        out = x.clone()
-        out.requires_grad = True
-        out._parents = (x,)
-    else:
-        out = x
-    _core.check(_core.lib.colure_rope_inplace(out.ptr, B, T, H, D, pos_offset, theta_base, 0), "rope_fwd")
+    out = Tensor(x.shape, requires_grad=req, _parents=(x,) if req else ()) if req else x
+    _core.check(_core.lib.colure_rope(x.ptr, out.ptr, B, T, H, D, pos_offset, theta_base, 0), "rope_fwd")
     if req:
         def _bwd(dy):
-            dx = dy.clone()
-            _core.check(_core.lib.colure_rope_inplace(dx.ptr, B, T, H, D, pos_offset, theta_base, 1), "rope_bwd")
+            dx = Tensor(x.shape)
+            _core.check(_core.lib.colure_rope(dy.ptr, dx.ptr, B, T, H, D, pos_offset, theta_base, 1), "rope_bwd")
             x._accum_grad(dx)
         out._backward_fn = _bwd
     return out

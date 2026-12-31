@@ -169,9 +169,10 @@ pub fn rmsnorm_bwd(
     rt.launch(func, (n as u32, 1, 1), (threads, 1, 1), 0, &mut params)
 }
 
-pub fn rope_inplace(
+pub fn rope(
     rt: &mut CudaRuntime,
-    x: CUdeviceptr,
+    x_in: CUdeviceptr,
+    x_out: CUdeviceptr,
     b: i32,
     t: i32,
     h: i32,
@@ -185,7 +186,8 @@ pub fn rope_inplace(
     let total = (b as u64) * (t as u64) * (h as u64) * ((d / 2) as u64);
     let threads = 256u32;
     let blocks = div_ceil(total, threads as u64);
-    let mut x = x;
+    let mut x_in = x_in;
+    let mut x_out = x_out;
     let mut b = b;
     let mut t = t;
     let mut h = h;
@@ -193,8 +195,9 @@ pub fn rope_inplace(
     let mut pos_offset = pos_offset;
     let mut theta_base = theta_base;
     let mut is_backward = is_backward;
-    let mut params: [*mut c_void; 8] = [
-        &mut x as *mut _ as *mut c_void,
+    let mut params: [*mut c_void; 9] = [
+        &mut x_in as *mut _ as *mut c_void,
+        &mut x_out as *mut _ as *mut c_void,
         &mut b as *mut _ as *mut c_void,
         &mut t as *mut _ as *mut c_void,
         &mut h as *mut _ as *mut c_void,
@@ -275,6 +278,135 @@ pub fn flash_attn_fwd(
     causal: i32,
 ) -> Result<(), String> {
     ensure_all_kernels(rt)?;
+
+    // Tensor-Core recomputing FlashAttention fast path for T <= 512 (zero persistent T*T VRAM!)
+    if t <= 512 {
+        let bh = b * h;
+        let td_bytes = (bh as usize) * (t as usize) * (d as usize) * 4;
+        let tt_bytes = (bh as usize) * (t as usize) * (t as usize) * 4;
+        let q_h = rt.allocator.alloc(td_bytes)?;
+        let k_h = rt.allocator.alloc(td_bytes)?;
+        let v_h = rt.allocator.alloc(td_bytes)?;
+        let o_h = rt.allocator.alloc(td_bytes)?;
+        let mut s_buf = rt.allocator.alloc(tt_bytes)?;
+
+        let mut res = permute_bthd_bhtd(rt, q, q_h, b, t, h, d, 0);
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, k, k_h, b, t, h, d, 0);
+        }
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, v, v_h, b, t, h, d, 0);
+        }
+
+        let stride_td = (t as i64) * (d as i64);
+        let stride_tt = (t as i64) * (t as i64);
+        let zero: f32 = 0.0;
+        let one: f32 = 1.0;
+
+        // S = scale * Q_h @ K_h^T
+        if res.is_ok() {
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_T,
+                        CUBLAS_OP_N,
+                        t,
+                        t,
+                        d,
+                        &scale as *const f32 as *const c_void,
+                        k_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        q_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        &zero as *const f32 as *const c_void,
+                        s_buf as *mut c_void,
+                        CUDA_R_32F,
+                        t,
+                        stride_tt,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa_tc_fwd_qk",
+            );
+        }
+
+        // In-place causal softmax: S -> P, save L = logsumexp
+        if res.is_ok() {
+            let f_sm = rt.kernels.get("causal_softmax_inplace_f32").unwrap();
+            let threads = (t.min(256) as u32).next_power_of_two().clamp(32, 256);
+            let mut l_p = l;
+            let mut bh_i = bh;
+            let mut t_i = t;
+            let mut c_i = causal;
+            let mut params: [*mut c_void; 5] = [
+                &mut s_buf as *mut _ as *mut c_void,
+                &mut l_p as *mut _ as *mut c_void,
+                &mut bh_i as *mut _ as *mut c_void,
+                &mut t_i as *mut _ as *mut c_void,
+                &mut c_i as *mut _ as *mut c_void,
+            ];
+            res = rt.launch(
+                f_sm,
+                (t as u32, bh as u32, 1),
+                (threads, 1, 1),
+                0,
+                &mut params,
+            );
+        }
+
+        // O_h = P @ V_h
+        if res.is_ok() {
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_N,
+                        d,
+                        t,
+                        t,
+                        &one as *const f32 as *const c_void,
+                        v_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        s_buf as *const c_void,
+                        CUDA_R_32F,
+                        t,
+                        stride_tt,
+                        &zero as *const f32 as *const c_void,
+                        o_h as *mut c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa_tc_fwd_pv",
+            );
+        }
+
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, o_h, o, b, t, h, d, 1);
+        }
+
+        rt.allocator.free(q_h);
+        rt.allocator.free(k_h);
+        rt.allocator.free(v_h);
+        rt.allocator.free(o_h);
+        rt.allocator.free(s_buf);
+        return res;
+    }
+
     let func = rt.kernels.get("flash_attn_fwd_f32").unwrap();
     let warps_per_block = 4u32;
     let grid_x = div_ceil(t as u64, warps_per_block as u64);
@@ -330,6 +462,257 @@ pub fn flash_attn_bwd(
     causal: i32,
 ) -> Result<(), String> {
     ensure_all_kernels(rt)?;
+
+    // Tensor-Core recomputing FlashAttention backward fast path for T <= 512
+    if t <= 512 {
+        let bh = b * h;
+        let td_bytes = (bh as usize) * (t as usize) * (d as usize) * 4;
+        let tt_bytes = (bh as usize) * (t as usize) * (t as usize) * 4;
+        let q_h = rt.allocator.alloc(td_bytes)?;
+        let k_h = rt.allocator.alloc(td_bytes)?;
+        let v_h = rt.allocator.alloc(td_bytes)?;
+        let do_h = rt.allocator.alloc(td_bytes)?;
+        let dq_h = rt.allocator.alloc(td_bytes)?;
+        let dk_h = rt.allocator.alloc(td_bytes)?;
+        let dv_h = rt.allocator.alloc(td_bytes)?;
+        let mut s_buf = rt.allocator.alloc(tt_bytes)?;
+        let mut dp_buf = rt.allocator.alloc(tt_bytes)?;
+
+        let mut res = permute_bthd_bhtd(rt, q, q_h, b, t, h, d, 0);
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, k, k_h, b, t, h, d, 0);
+        }
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, v, v_h, b, t, h, d, 0);
+        }
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, do_ptr, do_h, b, t, h, d, 0);
+        }
+
+        let stride_td = (t as i64) * (d as i64);
+        let stride_tt = (t as i64) * (t as i64);
+        let zero: f32 = 0.0;
+        let one: f32 = 1.0;
+
+        // Recompute S = scale * Q_h @ K_h^T -> s_buf
+        if res.is_ok() {
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_T,
+                        CUBLAS_OP_N,
+                        t,
+                        t,
+                        d,
+                        &scale as *const f32 as *const c_void,
+                        k_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        q_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        &zero as *const f32 as *const c_void,
+                        s_buf as *mut c_void,
+                        CUDA_R_32F,
+                        t,
+                        stride_tt,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa_tc_bwd_s",
+            );
+        }
+
+        // dP = dO_h @ V_h^T -> dp_buf
+        if res.is_ok() {
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_T,
+                        CUBLAS_OP_N,
+                        t,
+                        t,
+                        d,
+                        &one as *const f32 as *const c_void,
+                        v_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        do_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        &zero as *const f32 as *const c_void,
+                        dp_buf as *mut c_void,
+                        CUDA_R_32F,
+                        t,
+                        stride_tt,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa_tc_bwd_dp",
+            );
+        }
+
+        // In-place softmax backward: s_buf -> P, dp_buf -> dS
+        if res.is_ok() {
+            let f_smb = rt.kernels.get("causal_softmax_bwd_f32").unwrap();
+            let threads = (t.min(256) as u32).next_power_of_two().clamp(32, 256);
+            let mut l_p = l;
+            let mut bh_i = bh;
+            let mut t_i = t;
+            let mut sc_f = scale;
+            let mut c_i = causal;
+            let mut params: [*mut c_void; 7] = [
+                &mut s_buf as *mut _ as *mut c_void,
+                &mut dp_buf as *mut _ as *mut c_void,
+                &mut l_p as *mut _ as *mut c_void,
+                &mut bh_i as *mut _ as *mut c_void,
+                &mut t_i as *mut _ as *mut c_void,
+                &mut sc_f as *mut _ as *mut c_void,
+                &mut c_i as *mut _ as *mut c_void,
+            ];
+            res = rt.launch(
+                f_smb,
+                (t as u32, bh as u32, 1),
+                (threads, 1, 1),
+                0,
+                &mut params,
+            );
+        }
+
+        // dV_h = P^T @ dO_h
+        if res.is_ok() {
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_T,
+                        d,
+                        t,
+                        t,
+                        &one as *const f32 as *const c_void,
+                        do_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        s_buf as *const c_void,
+                        CUDA_R_32F,
+                        t,
+                        stride_tt,
+                        &zero as *const f32 as *const c_void,
+                        dv_h as *mut c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa_tc_bwd_dv",
+            );
+        }
+
+        // dQ_h = dS @ K_h
+        if res.is_ok() {
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_N,
+                        d,
+                        t,
+                        t,
+                        &one as *const f32 as *const c_void,
+                        k_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        dp_buf as *const c_void,
+                        CUDA_R_32F,
+                        t,
+                        stride_tt,
+                        &zero as *const f32 as *const c_void,
+                        dq_h as *mut c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa_tc_bwd_dq",
+            );
+        }
+
+        // dK_h = dS^T @ Q_h
+        if res.is_ok() {
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas,
+                        CUBLAS_OP_N,
+                        CUBLAS_OP_T,
+                        d,
+                        t,
+                        t,
+                        &one as *const f32 as *const c_void,
+                        q_h as *const c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        dp_buf as *const c_void,
+                        CUDA_R_32F,
+                        t,
+                        stride_tt,
+                        &zero as *const f32 as *const c_void,
+                        dk_h as *mut c_void,
+                        CUDA_R_32F,
+                        d,
+                        stride_td,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "fa_tc_bwd_dk",
+            );
+        }
+
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, dq_h, dq, b, t, h, d, 1);
+        }
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, dk_h, dk, b, t, h, d, 1);
+        }
+        if res.is_ok() {
+            res = permute_bthd_bhtd(rt, dv_h, dv, b, t, h, d, 1);
+        }
+
+        rt.allocator.free(q_h);
+        rt.allocator.free(k_h);
+        rt.allocator.free(v_h);
+        rt.allocator.free(do_h);
+        rt.allocator.free(dq_h);
+        rt.allocator.free(dk_h);
+        rt.allocator.free(dv_h);
+        rt.allocator.free(s_buf);
+        rt.allocator.free(dp_buf);
+        return res;
+    }
+
     let func_dq = rt.kernels.get("flash_attn_bwd_dq_f32").unwrap();
     let func_dkv = rt.kernels.get("flash_attn_bwd_dkv_f32").unwrap();
     let warps_per_block = 4u32;
@@ -656,7 +1039,8 @@ pub fn fused_adamw(
     ensure_all_kernels(rt)?;
     let func = rt.kernels.get("fused_adamw_f32").unwrap();
     let threads = 256u32;
-    let blocks = div_ceil(n as u64, threads as u64);
+    let work_items = if (n & 3) == 0 { n >> 2 } else { n };
+    let blocks = div_ceil(work_items as u64, threads as u64);
     let mut param = param;
     let mut grad = grad;
     let mut m = m;

@@ -9,6 +9,9 @@ pub mod transformer;
 use crate::cuda::context::CudaRuntime;
 
 pub fn ensure_all_kernels(rt: &mut CudaRuntime) -> Result<(), String> {
+    if rt.kernels_loaded {
+        return Ok(());
+    }
     if rt.kernels.get("rmsnorm_fwd_f32").is_none() {
         rt.kernels.compile_and_register(
             transformer::TRANSFORMER_KERNELS_SRC,
@@ -47,5 +50,6 @@ pub fn ensure_all_kernels(rt: &mut CudaRuntime) -> Result<(), String> {
         rt.kernels
             .compile_and_register(amp::AMP_KERNELS_SRC, amp::AMP_KERNEL_NAMES)?;
     }
+    rt.kernels_loaded = true;
     Ok(())
 }

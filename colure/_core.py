@@ -13,8 +13,12 @@ if os.name == "nt":
         if p.is_dir():
             os.add_dll_directory(str(p))
 
-_ROOT = Path(__file__).resolve().parent.parent
+_PKG_DIR = Path(__file__).resolve().parent
+_ROOT = _PKG_DIR.parent
 _DLL_CANDIDATES = [
+    _PKG_DIR / "colure_core.dll",
+    _PKG_DIR / "libcolure_core.so",
+    _PKG_DIR / "libcolure_core.dylib",
     _ROOT / "target" / "release" / "colure_core.dll",
     _ROOT / "target" / "debug" / "colure_core.dll",
     _ROOT / "target" / "release" / "libcolure_core.so",
@@ -96,6 +100,8 @@ lib.colure_rmsnorm_bwd.restype = c_int
 
 lib.colure_rope_inplace.argtypes = [c_ptr, c_int, c_int, c_int, c_int, c_int, c_float, c_int]
 lib.colure_rope_inplace.restype = c_int
+lib.colure_rope.argtypes = [c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_float, c_int]
+lib.colure_rope.restype = c_int
 
 lib.colure_swiglu_fwd.argtypes = [c_ptr, c_ptr, c_ptr, c_int64]
 lib.colure_swiglu_fwd.restype = c_int
@@ -144,6 +150,18 @@ lib.colure_fused_adamw.argtypes = [
     c_float, c_float, c_float, c_float, c_float, c_float, c_float, c_float, c_int
 ]
 lib.colure_fused_adamw.restype = c_int
+
+lib.colure_fused_adamw_multi.argtypes = [
+    c_int,
+    ctypes.POINTER(c_ptr),
+    ctypes.POINTER(c_ptr),
+    ctypes.POINTER(c_ptr),
+    ctypes.POINTER(c_ptr),
+    ctypes.POINTER(c_int64),
+    ctypes.POINTER(c_float),
+    c_float, c_float, c_float, c_float, c_float, c_float, c_float, c_int,
+]
+lib.colure_fused_adamw_multi.restype = c_int
 
 lib.colure_quantize_int8.argtypes = [c_ptr, c_ptr, c_ptr, c_int, c_int]
 lib.colure_quantize_int8.restype = c_int

@@ -17,6 +17,7 @@ pub struct CudaRuntime {
     pub device_name: String,
     pub allocator: CachingAllocator,
     pub kernels: KernelCache,
+    pub kernels_loaded: bool,
 }
 
 unsafe impl Send for CudaRuntime {}
@@ -111,6 +112,7 @@ impl CudaRuntime {
             device_name,
             allocator: CachingAllocator::new(),
             kernels,
+            kernels_loaded: false,
         })
     }
 

@@ -13,6 +13,8 @@ mod cuda;
 mod kernels;
 #[cfg(feature = "cuda")]
 mod ops;
+#[cfg(feature = "wgpu-backend")]
+mod wgpu_backend;
 
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -26,12 +28,17 @@ use cuda::ffi::CUdeviceptr;
 #[cfg(not(feature = "cuda"))]
 type CUdeviceptr = u64;
 
-// Backend selector: 0 = CUDA, 1 = Multi-threaded Rust CPU
+// Backend selector: 0 = CUDA, 1 = Multi-threaded Rust CPU, 2 = WGPU (DX12/Vulkan/Metal)
 static BACKEND_MODE: AtomicI32 = AtomicI32::new(if cfg!(feature = "cuda") { 0 } else { 1 });
 
 #[inline]
 fn is_cpu() -> bool {
-    BACKEND_MODE.load(Ordering::Relaxed) == 1 || !cfg!(feature = "cuda")
+    BACKEND_MODE.load(Ordering::Relaxed) != 0 || !cfg!(feature = "cuda")
+}
+
+#[inline]
+fn is_wgpu() -> bool {
+    BACKEND_MODE.load(Ordering::Relaxed) == 2 && cfg!(feature = "wgpu-backend")
 }
 
 #[no_mangle]
@@ -44,15 +51,43 @@ pub extern "C" fn colure_has_cuda() -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn colure_has_wgpu() -> c_int {
+    #[cfg(feature = "wgpu-backend")]
+    {
+        if wgpu_backend::has_wgpu() {
+            1
+        } else {
+            0
+        }
+    }
+    #[cfg(not(feature = "wgpu-backend"))]
+    {
+        0
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn colure_set_backend(mode: c_int) -> c_int {
     if mode == 0 && !cfg!(feature = "cuda") {
         return set_error(
-            "Colure was compiled without CUDA support; use CPU backend (mode=1)".to_string(),
+            "Colure was compiled without CUDA support; use WGPU (mode=2) or CPU (mode=1)"
+                .to_string(),
         );
     }
-    if mode != 0 && mode != 1 {
+    if mode == 2 {
+        #[cfg(not(feature = "wgpu-backend"))]
+        return set_error(
+            "Colure was compiled without wgpu-backend feature; rebuild with --features wgpu-backend"
+                .to_string(),
+        );
+        #[cfg(feature = "wgpu-backend")]
+        if !wgpu_backend::has_wgpu() {
+            return set_error("No hardware WGPU adapter available on this system".to_string());
+        }
+    }
+    if mode != 0 && mode != 1 && mode != 2 {
         return set_error(format!(
-            "Invalid backend mode {} (expected 0=CUDA, 1=CPU)",
+            "Invalid backend mode {} (expected 0=CUDA, 1=CPU, 2=WGPU)",
             mode
         ));
     }
@@ -62,7 +97,9 @@ pub extern "C" fn colure_set_backend(mode: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn colure_get_backend() -> c_int {
-    if is_cpu() {
+    if is_wgpu() {
+        2
+    } else if is_cpu() {
         1
     } else {
         0
@@ -136,6 +173,16 @@ pub extern "C" fn colure_device_info(
     sm_count: *mut c_int,
 ) -> c_int {
     if is_cpu() {
+        #[cfg(feature = "wgpu-backend")]
+        let name = if is_wgpu() {
+            wgpu_backend::device_description()
+        } else {
+            format!(
+                "Colure Native Multi-Core CPU ({} threads)",
+                cpu::num_threads()
+            )
+        };
+        #[cfg(not(feature = "wgpu-backend"))]
         let name = format!(
             "Colure Native Multi-Core CPU ({} threads)",
             cpu::num_threads()
@@ -468,6 +515,15 @@ pub extern "C" fn colure_gemm_f32(
     beta: f32,
 ) -> c_int {
     if is_cpu() {
+        #[cfg(feature = "wgpu-backend")]
+        if is_wgpu() && trans_a == 0 && alpha == 1.0 && beta == 0.0 {
+            if let Err(e) =
+                wgpu_backend::gemm_f32(a, b, c, m as usize, n as usize, k as usize, trans_b != 0)
+            {
+                return set_error(e);
+            }
+            return 0;
+        }
         cpu::gemm_f32(
             a,
             b,
@@ -519,6 +575,15 @@ pub extern "C" fn colure_gemm_fp16_tc(
     beta: f32,
 ) -> c_int {
     if is_cpu() {
+        #[cfg(feature = "wgpu-backend")]
+        if is_wgpu() && trans_a == 0 && alpha == 1.0 && beta == 0.0 {
+            if let Err(e) =
+                wgpu_backend::gemm_f32(a, b, c, m as usize, n as usize, k as usize, trans_b != 0)
+            {
+                return set_error(e);
+            }
+            return 0;
+        }
         cpu::gemm_f32(
             a,
             b,
@@ -567,6 +632,13 @@ pub extern "C" fn colure_rmsnorm_fwd(
     eps: f32,
 ) -> c_int {
     if is_cpu() {
+        #[cfg(feature = "wgpu-backend")]
+        if is_wgpu() && rstd == 0 {
+            if let Err(e) = wgpu_backend::rmsnorm_fwd(x, w, y, n as usize, d as usize, eps) {
+                return set_error(e);
+            }
+            return 0;
+        }
         cpu::rmsnorm_fwd(x, w, y, rstd, n as usize, d as usize, eps);
         return 0;
     }
@@ -691,6 +763,13 @@ pub extern "C" fn colure_swiglu_fwd(
     n: i64,
 ) -> c_int {
     if is_cpu() {
+        #[cfg(feature = "wgpu-backend")]
+        if is_wgpu() {
+            if let Err(e) = wgpu_backend::swiglu_fwd(gate, up, out, n as usize) {
+                return set_error(e);
+            }
+            return 0;
+        }
         cpu::swiglu_fwd(gate, up, out, n as usize);
         return 0;
     }
@@ -1275,6 +1354,15 @@ pub extern "C" fn colure_fused_int4_gemm(
     g: c_int,
 ) -> c_int {
     if is_cpu() {
+        #[cfg(feature = "wgpu-backend")]
+        if is_wgpu() && bias == 0 {
+            if let Err(e) = wgpu_backend::fused_int4_gemm(
+                x, w_q, scales, zeros, y, m as usize, n as usize, k as usize, g as usize,
+            ) {
+                return set_error(e);
+            }
+            return 0;
+        }
         cpu::fused_int4_gemm(
             x, w_q, scales, zeros, bias, y, m as usize, n as usize, k as usize, g as usize,
         );

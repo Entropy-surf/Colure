@@ -1,6 +1,6 @@
 [package]
 name = "colure_core"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Colure: Portable Multi-Backend (CUDA + Multi-Core CPU + WGSL) AI Framework — Pure-AI Successor to Dark-Forest"
 
@@ -11,6 +11,11 @@ crate-type = ["cdylib"]
 [features]
 default = ["cuda"]
 cuda = []
+wgpu-backend = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
 
 [profile.release]
 opt-level = 3

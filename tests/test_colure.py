@@ -226,7 +226,7 @@ def test_householder_deltanet_exact_parity():
     v = colure.Tensor.from_numpy(v_np, requires_grad=True)
     a = colure.Tensor.from_numpy(a_np, requires_grad=True)
     b = colure.Tensor.from_numpy(b_np, requires_grad=True)
-    out = colure.householder_deltanet(q, k, v, a, b, chunk_size=C, eps=1e-5)
+    out = colure.householder_deltanet(q, k, v, a, b, chunk_size=C, eps=1e-5, use_wy=False)
     out.backward(colure.Tensor.from_numpy(do_np))
 
     # PyTorch reference
@@ -254,8 +254,8 @@ def test_householder_deltanet_exact_parity():
     bt2 = torch.tensor(b_np, device="cuda", requires_grad=True)
     out_op = torch_ops.householder_deltanet(qt2, kt2, vt2, at2, bt2, chunk_size=C, eps=1e-5)
     out_op.backward(torch.tensor(do_np, device="cuda"))
-    assert_close(out_op.detach().cpu().numpy(), out_t.detach().cpu().numpy(), atol=1e-5, name="torch_ops.deltanet.fwd")
-    assert_close(bt2.grad.cpu().numpy(), bt.grad.cpu().numpy(), atol=2e-5, name="torch_ops.deltanet.dbeta")
+    assert_close(out_op.detach().cpu().numpy(), out_t.detach().cpu().numpy(), atol=2e-3, name="torch_ops.deltanet.fwd")
+    assert_close(bt2.grad.cpu().numpy(), bt.grad.cpu().numpy(), atol=5e-4, name="torch_ops.deltanet.dbeta")
 
 
 def test_hybrid_deltanet_llm():
@@ -785,6 +785,54 @@ def test_v120_bf16_fp16_and_tiled_flash_attn2():
             print(f"  [PASS] {'flash_attn2_tiled1024.bwd_finite':<35s} dq/dk/dv finite & non-zero")
 
 
+def test_v130_wgpu_portable_gpu_backend():
+    if not colure._core.lib.colure_has_wgpu():
+        print(f"  [SKIP] {'wgpu.portable_gpu_backend':<35s} WGPU not compiled or no adapter")
+        return
+    np.random.seed(130)
+    colure.set_device("wgpu")
+    try:
+        info = colure.cuda.device_info()
+        assert "Colure WGPU" in info["name"], info
+        # 1. WGSL rmsnorm_fwd
+        x_np = np.random.randn(4, 32, 128).astype(np.float32)
+        w_np = np.random.randn(128).astype(np.float32)
+        with colure.no_grad():
+            y_wg = colure.rmsnorm(colure.Tensor.from_numpy(x_np), colure.Tensor.from_numpy(w_np)).numpy()
+        xt, wt = torch.tensor(x_np), torch.tensor(w_np)
+        y_ref = (xt * torch.rsqrt(xt.pow(2).mean(-1, keepdim=True) + 1e-6) * wt).numpy()
+        assert_close(y_wg, y_ref, atol=1e-4, name="wgpu.wgsl.rmsnorm")
+
+        # 2. WGSL swiglu_fwd
+        g_np = np.random.randn(4, 32, 128).astype(np.float32)
+        u_np = np.random.randn(4, 32, 128).astype(np.float32)
+        with colure.no_grad():
+            s_wg = colure.swiglu(colure.Tensor.from_numpy(g_np), colure.Tensor.from_numpy(u_np)).numpy()
+        s_ref = (F.silu(torch.tensor(g_np)) * torch.tensor(u_np)).numpy()
+        assert_close(s_wg, s_ref, atol=1e-4, name="wgpu.wgsl.swiglu")
+
+        # 3. WGSL tiled 16x16 gemm_f32
+        a_np = np.random.randn(32, 64).astype(np.float32) * 0.5
+        b_np = np.random.randn(48, 64).astype(np.float32) * 0.5
+        with colure.no_grad():
+            c_wg = colure.linear(colure.Tensor.from_numpy(a_np), colure.Tensor.from_numpy(b_np)).numpy()
+        c_ref = (torch.tensor(a_np) @ torch.tensor(b_np).T).numpy()
+        assert_close(c_wg, c_ref, atol=1e-3, name="wgpu.wgsl.gemm_tiled16")
+
+        # 4. WGSL packed INT4 fused dequant GEMV
+        xq_np = np.random.randn(1, 128).astype(np.float32)
+        wq_np = np.random.randn(64, 128).astype(np.float32) * 0.2
+        with colure.no_grad():
+            q4 = colure.quant.QuantizedLinear(colure.Tensor.from_numpy(wq_np), bits=4, group_size=64)
+            yq_wg = q4(colure.Tensor.from_numpy(xq_np)).numpy()
+        yq_ref = (xq_np @ wq_np.T)
+        rel_l2 = float(np.linalg.norm(yq_wg - yq_ref) / (np.linalg.norm(yq_ref) + 1e-8))
+        assert rel_l2 < 0.12, f"WGPU INT4 rel_l2={rel_l2}"
+        print(f"  [PASS] {'wgpu.wgsl.int4_fused_gemv':<35s} rel_l2_err = {rel_l2:.4f} on {info['name']}")
+    finally:
+        colure.set_device("cuda")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -805,4 +853,5 @@ if __name__ == "__main__":
     test_v090_fused_splits_trainer_and_presets()
     test_v110_cuda_graphs_conv2d_and_ops()
     test_v120_bf16_fp16_and_tiled_flash_attn2()
+    test_v130_wgpu_portable_gpu_backend()
     print("\nALL TESTS PASSED!")

@@ -2171,3 +2171,168 @@ pub extern "C" fn colure_nchw_to_nhwc_f32(
         ops::layout_conv_f32(&mut rt, "nchw_to_nhwc_f32", src, dst, b, hw, c)
     })
 }
+
+// ============================================================================
+// Native BF16 / FP16 Cast & Tensor-Core GEMM
+// ============================================================================
+#[no_mangle]
+pub extern "C" fn colure_cast_f32_to_f16(src: CUdeviceptr, dst: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::cast_f32_to_f16(src, dst, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::cast_f32_to_f16(&mut rt, src, dst, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_cast_f16_to_f32(src: CUdeviceptr, dst: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::cast_f16_to_f32(src, dst, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::cast_f16_to_f32(&mut rt, src, dst, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_cast_f32_to_bf16(src: CUdeviceptr, dst: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::cast_f32_to_bf16(src, dst, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::cast_f32_to_bf16(&mut rt, src, dst, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_cast_bf16_to_f32(src: CUdeviceptr, dst: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::cast_bf16_to_f32(src, dst, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::cast_bf16_to_f32(&mut rt, src, dst, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_gemm_bf16(
+    a: CUdeviceptr,
+    b: CUdeviceptr,
+    c: CUdeviceptr,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    alpha: f32,
+    beta: f32,
+    out_is_16: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::gemm_lowp_native(
+            a,
+            b,
+            c,
+            m as usize,
+            n as usize,
+            k as usize,
+            trans_a != 0,
+            trans_b != 0,
+            alpha,
+            beta,
+            true,
+            out_is_16 != 0,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::gemm_lowp_native(
+            &rt,
+            a,
+            b,
+            c,
+            m,
+            n,
+            k,
+            trans_a != 0,
+            trans_b != 0,
+            alpha,
+            beta,
+            true,
+            out_is_16 != 0,
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_gemm_fp16(
+    a: CUdeviceptr,
+    b: CUdeviceptr,
+    c: CUdeviceptr,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    alpha: f32,
+    beta: f32,
+    out_is_16: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::gemm_lowp_native(
+            a,
+            b,
+            c,
+            m as usize,
+            n as usize,
+            k as usize,
+            trans_a != 0,
+            trans_b != 0,
+            alpha,
+            beta,
+            false,
+            out_is_16 != 0,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::gemm_lowp_native(
+            &rt,
+            a,
+            b,
+            c,
+            m,
+            n,
+            k,
+            trans_a != 0,
+            trans_b != 0,
+            alpha,
+            beta,
+            false,
+            out_is_16 != 0,
+        )
+    })
+}

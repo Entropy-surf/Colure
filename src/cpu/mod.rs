@@ -1588,6 +1588,182 @@ pub fn nchw_to_nhwc_f32(src_p: u64, dst_p: u64, b: usize, hw: usize, c: usize) {
     });
 }
 
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let mut bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    bits = bits.wrapping_add(0x7fff + lsb);
+    (bits >> 16) as u16
+}
+
+#[inline]
+fn bf16_bits_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+#[inline]
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - exp);
+        return sign | (((m + 0x1000) >> 13) as u16);
+    } else if exp >= 31 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let m = mant + 0x1000;
+    if (m & 0x0080_0000) != 0 {
+        if exp + 1 >= 31 {
+            return sign | 0x7c00;
+        }
+        sign | (((exp + 1) as u16) << 10)
+    } else {
+        sign | ((exp as u16) << 10) | ((m >> 13) as u16)
+    }
+}
+
+#[inline]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x03ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e = -14i32;
+        let mut m = mant;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03ff;
+        f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13))
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+    }
+}
+
+pub fn cast_f32_to_bf16(src_p: u64, dst_p: u64, n: usize) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let src = sa as *const f32;
+        let dst = da as *mut u16;
+        for i in start..end {
+            *dst.add(i) = f32_to_bf16_bits(*src.add(i));
+        }
+    });
+}
+
+pub fn cast_bf16_to_f32(src_p: u64, dst_p: u64, n: usize) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let src = sa as *const u16;
+        let dst = da as *mut f32;
+        for i in start..end {
+            *dst.add(i) = bf16_bits_to_f32(*src.add(i));
+        }
+    });
+}
+
+pub fn cast_f32_to_f16(src_p: u64, dst_p: u64, n: usize) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let src = sa as *const f32;
+        let dst = da as *mut u16;
+        for i in start..end {
+            *dst.add(i) = f32_to_f16_bits(*src.add(i));
+        }
+    });
+}
+
+pub fn cast_f16_to_f32(src_p: u64, dst_p: u64, n: usize) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let src = sa as *const u16;
+        let dst = da as *mut f32;
+        for i in start..end {
+            *dst.add(i) = f16_bits_to_f32(*src.add(i));
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_lowp_native(
+    a_p: u64,
+    b_p: u64,
+    c_p: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+    trans_a: bool,
+    trans_b: bool,
+    alpha: f32,
+    beta: f32,
+    is_bf16: bool,
+    out_is_16: bool,
+) {
+    let a_len = m * k;
+    let b_len = k * n;
+    let c_len = m * n;
+    let mut a_f32 = vec![0.0f32; a_len];
+    let mut b_f32 = vec![0.0f32; b_len];
+    if is_bf16 {
+        cast_bf16_to_f32(a_p, a_f32.as_mut_ptr() as u64, a_len);
+        cast_bf16_to_f32(b_p, b_f32.as_mut_ptr() as u64, b_len);
+    } else {
+        cast_f16_to_f32(a_p, a_f32.as_mut_ptr() as u64, a_len);
+        cast_f16_to_f32(b_p, b_f32.as_mut_ptr() as u64, b_len);
+    }
+    if out_is_16 {
+        let mut c_f32 = vec![0.0f32; c_len];
+        if beta != 0.0 {
+            if is_bf16 {
+                cast_bf16_to_f32(c_p, c_f32.as_mut_ptr() as u64, c_len);
+            } else {
+                cast_f16_to_f32(c_p, c_f32.as_mut_ptr() as u64, c_len);
+            }
+        }
+        gemm_f32(
+            a_f32.as_ptr() as u64,
+            b_f32.as_ptr() as u64,
+            c_f32.as_mut_ptr() as u64,
+            m,
+            n,
+            k,
+            trans_a,
+            trans_b,
+            alpha,
+            beta,
+        );
+        if is_bf16 {
+            cast_f32_to_bf16(c_f32.as_ptr() as u64, c_p, c_len);
+        } else {
+            cast_f32_to_f16(c_f32.as_ptr() as u64, c_p, c_len);
+        }
+    } else {
+        gemm_f32(
+            a_f32.as_ptr() as u64,
+            b_f32.as_ptr() as u64,
+            c_p,
+            m,
+            n,
+            k,
+            trans_a,
+            trans_b,
+            alpha,
+            beta,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

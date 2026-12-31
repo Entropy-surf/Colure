@@ -291,6 +291,10 @@ lib.colure_im2col_f32.argtypes = [
     c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int
 ]
 lib.colure_im2col_f32.restype = c_int
+lib.colure_im2col_f16.argtypes = [
+    c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int
+]
+lib.colure_im2col_f16.restype = c_int
 lib.colure_col2im_f32.argtypes = [
     c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int
 ]

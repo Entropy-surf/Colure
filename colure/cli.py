@@ -13,7 +13,7 @@ def _cmd_info() -> None:
         avail.insert(0, "cuda")
     if colure._core.lib.colure_has_wgpu():
         avail.insert(1 if "cuda" in avail else 0, "wgpu")
-    print(f"Colure {getattr(colure, '__version__', '1.3.0')}")
+    print(f"Colure {getattr(colure, '__version__', '2.0.0')}")
     print(f"  Active backend: {colure.get_device()}")
     print(f"  Available:      {', '.join(avail)}")
     print(f"  Device:         {info['name']}")
@@ -36,6 +36,7 @@ def _cmd_bench() -> None:
     b.bench_long_context_wy_vs_sdpa()
     b.bench_dynamic_jit_fusion()
     b.bench_conv2d()
+    b.bench_triple_backend()
 
 
 def _cmd_demo() -> None:

@@ -278,12 +278,16 @@ pub fn flash_attn_fwd(
     causal: i32,
 ) -> Result<(), String> {
     ensure_all_kernels(rt)?;
+    let is_causal = causal & 1;
+    let use_fp16 = (causal & 2) != 0;
 
     // Tensor-Core recomputing FlashAttention fast path for T <= 512 (zero persistent T*T VRAM!)
     if t <= 512 {
         let bh = b * h;
-        let td_bytes = (bh as usize) * (t as usize) * (d as usize) * 4;
-        let tt_bytes = (bh as usize) * (t as usize) * (t as usize) * 4;
+        let td_elems = (bh as usize) * (t as usize) * (d as usize);
+        let tt_elems = (bh as usize) * (t as usize) * (t as usize);
+        let td_bytes = td_elems * 4;
+        let tt_bytes = tt_elems * 4;
         let q_h = rt.allocator.alloc(td_bytes)?;
         let k_h = rt.allocator.alloc(td_bytes)?;
         let v_h = rt.allocator.alloc(td_bytes)?;
@@ -303,96 +307,205 @@ pub fn flash_attn_fwd(
         let zero: f32 = 0.0;
         let one: f32 = 1.0;
 
-        // S = scale * Q_h @ K_h^T
-        if res.is_ok() {
-            res = check_cublas(
-                unsafe {
-                    cublasGemmStridedBatchedEx(
-                        rt.cublas,
-                        CUBLAS_OP_T,
-                        CUBLAS_OP_N,
-                        t,
-                        t,
-                        d,
-                        &scale as *const f32 as *const c_void,
-                        k_h as *const c_void,
-                        CUDA_R_32F,
-                        d,
-                        stride_td,
-                        q_h as *const c_void,
-                        CUDA_R_32F,
-                        d,
-                        stride_td,
-                        &zero as *const f32 as *const c_void,
-                        s_buf as *mut c_void,
-                        CUDA_R_32F,
-                        t,
-                        stride_tt,
-                        bh,
-                        CUBLAS_COMPUTE_32F_FAST_TF32,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-                    )
-                },
-                "fa_tc_fwd_qk",
-            );
-        }
+        if use_fp16 {
+            let q_f16 = rt.allocator.alloc(td_elems * 2)?;
+            let k_f16 = rt.allocator.alloc(td_elems * 2)?;
+            let v_f16 = rt.allocator.alloc(td_elems * 2)?;
+            let p_f16 = rt.allocator.alloc(tt_elems * 2)?;
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, q_h, q_f16, td_elems as i64);
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, k_h, k_f16, td_elems as i64);
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, v_h, v_f16, td_elems as i64);
+            }
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            t,
+                            t,
+                            d,
+                            &scale as *const f32 as *const c_void,
+                            k_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            q_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            &zero as *const f32 as *const c_void,
+                            s_buf as *mut c_void,
+                            CUDA_R_32F,
+                            t,
+                            stride_tt,
+                            bh,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_fp16_fwd_qk",
+                );
+            }
+            if res.is_ok() {
+                let f_sm = rt.kernels.get("causal_softmax_inplace_f32").unwrap();
+                let threads = (t.min(256) as u32).next_power_of_two().clamp(32, 256);
+                let mut l_p = l;
+                let mut bh_i = bh;
+                let mut t_i = t;
+                let mut c_i = is_causal;
+                let mut params: [*mut c_void; 5] = [
+                    &mut s_buf as *mut _ as *mut c_void,
+                    &mut l_p as *mut _ as *mut c_void,
+                    &mut bh_i as *mut _ as *mut c_void,
+                    &mut t_i as *mut _ as *mut c_void,
+                    &mut c_i as *mut _ as *mut c_void,
+                ];
+                res = rt.launch(
+                    f_sm,
+                    (t as u32, bh as u32, 1),
+                    (threads, 1, 1),
+                    0,
+                    &mut params,
+                );
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, s_buf, p_f16, tt_elems as i64);
+            }
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            d,
+                            t,
+                            t,
+                            &one as *const f32 as *const c_void,
+                            v_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            p_f16 as *const c_void,
+                            CUDA_R_16F,
+                            t,
+                            stride_tt,
+                            &zero as *const f32 as *const c_void,
+                            o_h as *mut c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            bh,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_fp16_fwd_pv",
+                );
+            }
+            rt.allocator.free(q_f16);
+            rt.allocator.free(k_f16);
+            rt.allocator.free(v_f16);
+            rt.allocator.free(p_f16);
+        } else {
+            // S = scale * Q_h @ K_h^T (TF32)
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            t,
+                            t,
+                            d,
+                            &scale as *const f32 as *const c_void,
+                            k_h as *const c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            q_h as *const c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            &zero as *const f32 as *const c_void,
+                            s_buf as *mut c_void,
+                            CUDA_R_32F,
+                            t,
+                            stride_tt,
+                            bh,
+                            CUBLAS_COMPUTE_32F_FAST_TF32,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_tc_fwd_qk",
+                );
+            }
 
-        // In-place causal softmax: S -> P, save L = logsumexp
-        if res.is_ok() {
-            let f_sm = rt.kernels.get("causal_softmax_inplace_f32").unwrap();
-            let threads = (t.min(256) as u32).next_power_of_two().clamp(32, 256);
-            let mut l_p = l;
-            let mut bh_i = bh;
-            let mut t_i = t;
-            let mut c_i = causal;
-            let mut params: [*mut c_void; 5] = [
-                &mut s_buf as *mut _ as *mut c_void,
-                &mut l_p as *mut _ as *mut c_void,
-                &mut bh_i as *mut _ as *mut c_void,
-                &mut t_i as *mut _ as *mut c_void,
-                &mut c_i as *mut _ as *mut c_void,
-            ];
-            res = rt.launch(
-                f_sm,
-                (t as u32, bh as u32, 1),
-                (threads, 1, 1),
-                0,
-                &mut params,
-            );
-        }
+            // In-place causal softmax: S -> P, save L = logsumexp
+            if res.is_ok() {
+                let f_sm = rt.kernels.get("causal_softmax_inplace_f32").unwrap();
+                let threads = (t.min(256) as u32).next_power_of_two().clamp(32, 256);
+                let mut l_p = l;
+                let mut bh_i = bh;
+                let mut t_i = t;
+                let mut c_i = is_causal;
+                let mut params: [*mut c_void; 5] = [
+                    &mut s_buf as *mut _ as *mut c_void,
+                    &mut l_p as *mut _ as *mut c_void,
+                    &mut bh_i as *mut _ as *mut c_void,
+                    &mut t_i as *mut _ as *mut c_void,
+                    &mut c_i as *mut _ as *mut c_void,
+                ];
+                res = rt.launch(
+                    f_sm,
+                    (t as u32, bh as u32, 1),
+                    (threads, 1, 1),
+                    0,
+                    &mut params,
+                );
+            }
 
-        // O_h = P @ V_h
-        if res.is_ok() {
-            res = check_cublas(
-                unsafe {
-                    cublasGemmStridedBatchedEx(
-                        rt.cublas,
-                        CUBLAS_OP_N,
-                        CUBLAS_OP_N,
-                        d,
-                        t,
-                        t,
-                        &one as *const f32 as *const c_void,
-                        v_h as *const c_void,
-                        CUDA_R_32F,
-                        d,
-                        stride_td,
-                        s_buf as *const c_void,
-                        CUDA_R_32F,
-                        t,
-                        stride_tt,
-                        &zero as *const f32 as *const c_void,
-                        o_h as *mut c_void,
-                        CUDA_R_32F,
-                        d,
-                        stride_td,
-                        bh,
-                        CUBLAS_COMPUTE_32F_FAST_TF32,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-                    )
-                },
-                "fa_tc_fwd_pv",
-            );
+            // O_h = P @ V_h (TF32)
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            d,
+                            t,
+                            t,
+                            &one as *const f32 as *const c_void,
+                            v_h as *const c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            s_buf as *const c_void,
+                            CUDA_R_32F,
+                            t,
+                            stride_tt,
+                            &zero as *const f32 as *const c_void,
+                            o_h as *mut c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            bh,
+                            CUBLAS_COMPUTE_32F_FAST_TF32,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_tc_fwd_pv",
+                );
+            }
         }
 
         if res.is_ok() {
@@ -476,7 +589,7 @@ pub fn flash_attn_fwd(
         let mut k_start = 0i32;
         while k_start < t {
             let k_len = (t - k_start).min(BC);
-            let q_start = if causal != 0 { k_start } else { 0 };
+            let q_start = if is_causal != 0 { k_start } else { 0 };
             let q_len = t - q_start;
             let q_f16_off = q_f16 + (q_start as u64) * (d as u64) * 2;
             let k_f16_off = k_f16 + (k_start as u64) * (d as u64) * 2;
@@ -530,7 +643,7 @@ pub fn flash_attn_fwd(
             let mut ql_i = q_len;
             let mut ks_i = k_start;
             let mut kl_i = k_len;
-            let mut c_i = causal;
+            let mut c_i = is_causal;
             let mut p_sm: [*mut c_void; 13] = [
                 &mut s_tile as *mut _ as *mut c_void,
                 &mut p_tile_f16 as *mut _ as *mut c_void,
@@ -658,9 +771,13 @@ pub fn flash_attn_bwd(
 
     // Tensor-Core recomputing FlashAttention backward fast path for T <= 512
     if t <= 512 {
+        let is_causal = causal & 1;
+        let use_fp16 = (causal & 2) != 0;
         let bh = b * h;
-        let td_bytes = (bh as usize) * (t as usize) * (d as usize) * 4;
-        let tt_bytes = (bh as usize) * (t as usize) * (t as usize) * 4;
+        let td_elems = (bh as usize) * (t as usize) * (d as usize);
+        let tt_elems = (bh as usize) * (t as usize) * (t as usize);
+        let td_bytes = td_elems * 4;
+        let tt_bytes = tt_elems * 4;
         let q_h = rt.allocator.alloc(td_bytes)?;
         let k_h = rt.allocator.alloc(td_bytes)?;
         let v_h = rt.allocator.alloc(td_bytes)?;
@@ -687,7 +804,246 @@ pub fn flash_attn_bwd(
         let zero: f32 = 0.0;
         let one: f32 = 1.0;
 
-        // Recompute S = scale * Q_h @ K_h^T -> s_buf
+        if use_fp16 {
+            let q_f16 = rt.allocator.alloc(td_elems * 2)?;
+            let k_f16 = rt.allocator.alloc(td_elems * 2)?;
+            let v_f16 = rt.allocator.alloc(td_elems * 2)?;
+            let do_f16 = rt.allocator.alloc(td_elems * 2)?;
+            let p_f16 = rt.allocator.alloc(tt_elems * 2)?;
+            let ds_f16 = rt.allocator.alloc(tt_elems * 2)?;
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, q_h, q_f16, td_elems as i64);
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, k_h, k_f16, td_elems as i64);
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, v_h, v_f16, td_elems as i64);
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, do_h, do_f16, td_elems as i64);
+            }
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            t,
+                            t,
+                            d,
+                            &scale as *const f32 as *const c_void,
+                            k_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            q_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            &zero as *const f32 as *const c_void,
+                            s_buf as *mut c_void,
+                            CUDA_R_32F,
+                            t,
+                            stride_tt,
+                            bh,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_fp16_bwd_s",
+                );
+            }
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            t,
+                            t,
+                            d,
+                            &one as *const f32 as *const c_void,
+                            v_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            do_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            &zero as *const f32 as *const c_void,
+                            dp_buf as *mut c_void,
+                            CUDA_R_32F,
+                            t,
+                            stride_tt,
+                            bh,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_fp16_bwd_dp",
+                );
+            }
+            if res.is_ok() {
+                let f_smb = rt.kernels.get("causal_softmax_bwd_f32").unwrap();
+                let threads = (t.min(256) as u32).next_power_of_two().clamp(32, 256);
+                let mut l_p = l;
+                let mut bh_i = bh;
+                let mut t_i = t;
+                let mut sc_f = scale;
+                let mut c_i = is_causal;
+                let mut params: [*mut c_void; 7] = [
+                    &mut s_buf as *mut _ as *mut c_void,
+                    &mut dp_buf as *mut _ as *mut c_void,
+                    &mut l_p as *mut _ as *mut c_void,
+                    &mut bh_i as *mut _ as *mut c_void,
+                    &mut t_i as *mut _ as *mut c_void,
+                    &mut sc_f as *mut _ as *mut c_void,
+                    &mut c_i as *mut _ as *mut c_void,
+                ];
+                res = rt.launch(
+                    f_smb,
+                    (t as u32, bh as u32, 1),
+                    (threads, 1, 1),
+                    0,
+                    &mut params,
+                );
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, s_buf, p_f16, tt_elems as i64);
+            }
+            if res.is_ok() {
+                res = cast_f32_to_f16(rt, dp_buf, ds_f16, tt_elems as i64);
+            }
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_T,
+                            d,
+                            t,
+                            t,
+                            &one as *const f32 as *const c_void,
+                            do_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            p_f16 as *const c_void,
+                            CUDA_R_16F,
+                            t,
+                            stride_tt,
+                            &zero as *const f32 as *const c_void,
+                            dv_h as *mut c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            bh,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_fp16_bwd_dv",
+                );
+            }
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            d,
+                            t,
+                            t,
+                            &one as *const f32 as *const c_void,
+                            k_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            ds_f16 as *const c_void,
+                            CUDA_R_16F,
+                            t,
+                            stride_tt,
+                            &zero as *const f32 as *const c_void,
+                            dq_h as *mut c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            bh,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_fp16_bwd_dq",
+                );
+            }
+            if res.is_ok() {
+                res = check_cublas(
+                    unsafe {
+                        cublasGemmStridedBatchedEx(
+                            rt.cublas,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_T,
+                            d,
+                            t,
+                            t,
+                            &one as *const f32 as *const c_void,
+                            q_f16 as *const c_void,
+                            CUDA_R_16F,
+                            d,
+                            stride_td,
+                            ds_f16 as *const c_void,
+                            CUDA_R_16F,
+                            t,
+                            stride_tt,
+                            &zero as *const f32 as *const c_void,
+                            dk_h as *mut c_void,
+                            CUDA_R_32F,
+                            d,
+                            stride_td,
+                            bh,
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    },
+                    "fa_fp16_bwd_dk",
+                );
+            }
+            rt.allocator.free(q_f16);
+            rt.allocator.free(k_f16);
+            rt.allocator.free(v_f16);
+            rt.allocator.free(do_f16);
+            rt.allocator.free(p_f16);
+            rt.allocator.free(ds_f16);
+
+            if res.is_ok() {
+                res = permute_bthd_bhtd(rt, dq_h, dq, b, t, h, d, 1);
+            }
+            if res.is_ok() {
+                res = permute_bthd_bhtd(rt, dk_h, dk, b, t, h, d, 1);
+            }
+            if res.is_ok() {
+                res = permute_bthd_bhtd(rt, dv_h, dv, b, t, h, d, 1);
+            }
+
+            rt.allocator.free(q_h);
+            rt.allocator.free(k_h);
+            rt.allocator.free(v_h);
+            rt.allocator.free(do_h);
+            rt.allocator.free(dq_h);
+            rt.allocator.free(dk_h);
+            rt.allocator.free(dv_h);
+            rt.allocator.free(s_buf);
+            rt.allocator.free(dp_buf);
+            return res;
+        }
+
+        // Recompute S = scale * Q_h @ K_h^T -> s_buf (TF32)
         if res.is_ok() {
             res = check_cublas(
                 unsafe {
@@ -763,7 +1119,7 @@ pub fn flash_attn_bwd(
             let mut bh_i = bh;
             let mut t_i = t;
             let mut sc_f = scale;
-            let mut c_i = causal;
+            let mut c_i = is_causal;
             let mut params: [*mut c_void; 7] = [
                 &mut s_buf as *mut _ as *mut c_void,
                 &mut dp_buf as *mut _ as *mut c_void,
@@ -3030,6 +3386,60 @@ pub fn im2col_f32(
     let mut params: [*mut c_void; 12] = [
         &mut x as *mut _ as *mut c_void,
         &mut cols as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut c as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+        &mut w as *mut _ as *mut c_void,
+        &mut kh as *mut _ as *mut c_void,
+        &mut kw as *mut _ as *mut c_void,
+        &mut stride as *mut _ as *mut c_void,
+        &mut pad as *mut _ as *mut c_void,
+        &mut ho as *mut _ as *mut c_void,
+        &mut wo as *mut _ as *mut c_void,
+    ];
+    rt.launch(
+        func,
+        (div_ceil(total, 256), 1, 1),
+        (256, 1, 1),
+        0,
+        &mut params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn im2col_f16(
+    rt: &mut CudaRuntime,
+    x: CUdeviceptr,
+    cols_f16: CUdeviceptr,
+    b: i32,
+    c: i32,
+    h: i32,
+    w: i32,
+    kh: i32,
+    kw: i32,
+    stride: i32,
+    pad: i32,
+    ho: i32,
+    wo: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("im2col_f16").unwrap();
+    let total = (b as u64) * (ho as u64) * (wo as u64) * (c as u64) * (kh as u64) * (kw as u64);
+    let mut x = x;
+    let mut cols_f16 = cols_f16;
+    let mut b = b;
+    let mut c = c;
+    let mut h = h;
+    let mut w = w;
+    let mut kh = kh;
+    let mut kw = kw;
+    let mut stride = stride;
+    let mut pad = pad;
+    let mut ho = ho;
+    let mut wo = wo;
+    let mut params: [*mut c_void; 12] = [
+        &mut x as *mut _ as *mut c_void,
+        &mut cols_f16 as *mut _ as *mut c_void,
         &mut b as *mut _ as *mut c_void,
         &mut c as *mut _ as *mut c_void,
         &mut h as *mut _ as *mut c_void,

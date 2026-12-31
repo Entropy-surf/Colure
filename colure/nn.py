@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import math
+from typing import List, Optional
+
+import numpy as np
+
+from .checkpoint import checkpoint
+from .tensor import (
+    Parameter,
+    Tensor,
+    embedding,
+    flash_attention,
+    fused_cross_entropy,
+    householder_deltanet,
+    linear,
+    no_grad,
+    permute_bthd_bhtd,
+    rmsnorm,
+    rope,
+    swiglu,
+)
+
+
+class Module:
+    def parameters(self) -> List[Parameter]:
+        params: List[Parameter] = []
+        seen = set()
+
+        def _collect(obj):
+            if isinstance(obj, Parameter):
+                if id(obj) not in seen:
+                    seen.add(id(obj))
+                    params.append(obj)
+            elif isinstance(obj, Module):
+                for v in obj.__dict__.values():
+                    _collect(v)
+            elif hasattr(obj, "parameters") and callable(obj.parameters):
+                for p in obj.parameters():
+                    if id(p) not in seen:
+                        seen.add(id(p))
+                        params.append(p)
+            elif isinstance(obj, (list, tuple)):
+                for item in obj:
+                    _collect(item)
+
+        _collect(self)
+        return params
+
+    def num_parameters(self) -> int:
+        return sum(p.numel for p in self.parameters())
+
+    def zero_grad(self) -> None:
+        for p in self.parameters():
+            p.zero_grad()
+
+
+class Linear(Module):
+    def __init__(self, in_features: int, out_features: int, bias: bool = False):
+        self.in_features = in_features
+        self.out_features = out_features
+        std = 1.0 / math.sqrt(in_features)
+        self.weight = Parameter(Tensor.randn((out_features, in_features), std=std))
+        self.bias = Parameter(Tensor.zeros((out_features,))) if bias else None
+
+    def __call__(self, x: Tensor) -> Tensor:
+        return linear(x, self.weight, self.bias)
+
+
+class Embedding(Module):
+    def __init__(self, num_embeddings: int, embedding_dim: int):
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        self.weight = Parameter(Tensor.randn((num_embeddings, embedding_dim), std=0.02))
+
+    def __call__(self, indices: Tensor) -> Tensor:
+        return embedding(indices, self.weight)
+
+
+class RMSNorm(Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        self.dim = dim
+        self.eps = eps
+        self.weight = Parameter(Tensor.ones((dim,)))
+
+    def __call__(self, x: Tensor) -> Tensor:
+        return rmsnorm(x, self.weight, self.eps)
+
+
+class SwiGLU(Module):
+    def __init__(self, dim: int, hidden_dim: int):
+        self.w_gate = Linear(dim, hidden_dim, bias=False)
+        self.w_up = Linear(dim, hidden_dim, bias=False)
+        self.w_down = Linear(hidden_dim, dim, bias=False)
+
+    def __call__(self, x: Tensor) -> Tensor:
+        return self.w_down(swiglu(self.w_gate(x), self.w_up(x)))
+
+
+class FlashCausalAttention(Module):
+    """Multi-Head Causal Self-Attention with Fused RoPE & O(T)-VRAM FlashAttention."""
+
+    def __init__(self, dim: int, n_heads: int, rope_theta: float = 10000.0):
+        assert dim % n_heads == 0
+        self.dim = dim
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        self.rope_theta = rope_theta
+
+        self.wq = Linear(dim, dim, bias=False)
+        self.wk = Linear(dim, dim, bias=False)
+        self.wv = Linear(dim, dim, bias=False)
+        self.wo = Linear(dim, dim, bias=False)
+
+    def __call__(self, x: Tensor, pos_offset: int = 0) -> Tensor:
+        B, T, D = x.shape
+        q = self.wq(x).view(B, T, self.n_heads, self.head_dim)
+        k = self.wk(x).view(B, T, self.n_heads, self.head_dim)
+        v = self.wv(x).view(B, T, self.n_heads, self.head_dim)
+
+        q = rope(q, pos_offset=pos_offset, theta_base=self.rope_theta)
+        k = rope(k, pos_offset=pos_offset, theta_base=self.rope_theta)
+
+        attn_out = flash_attention(q, k, v, causal=True)
+        return self.wo(attn_out.view(B, T, D))
+
+
+class HouseholderDeltaNetLayer(Module):
+    """
+    Signed Householder-Gated DeltaNet sequence mixer (O(T) linear time, O(1) decode state,
+    negative-eigenvalue beta in (0, 2) for exact state tracking).
+    """
+
+    def __init__(self, dim: int, n_heads: int, chunk_size: int = 64):
+        assert dim % n_heads == 0
+        self.dim = dim
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        self.chunk_size = chunk_size
+
+        self.wq = Linear(dim, dim, bias=False)
+        self.wk = Linear(dim, dim, bias=False)
+        self.wv = Linear(dim, dim, bias=False)
+        self.w_alpha = Linear(dim, n_heads, bias=True)
+        self.w_beta = Linear(dim, n_heads, bias=True)
+        self.wo = Linear(dim, dim, bias=False)
+
+    def __call__(self, x: Tensor) -> Tensor:
+        B, T, D = x.shape
+        H, hd = self.n_heads, self.head_dim
+
+        q = permute_bthd_bhtd(self.wq(x).view(B, T, H, hd)).view(B * H, T, hd)
+        k = permute_bthd_bhtd(self.wk(x).view(B, T, H, hd)).view(B * H, T, hd)
+        v = permute_bthd_bhtd(self.wv(x).view(B, T, H, hd)).view(B * H, T, hd)
+
+        # alpha in (0, 1), beta in (0, 2) via signed Householder reflection range
+        alphas = permute_bthd_bhtd(self.w_alpha(x).sigmoid().view(B, T, H, 1)).view(B * H, T)
+        betas = permute_bthd_bhtd(self.w_beta(x).sigmoid2().view(B, T, H, 1)).view(B * H, T)
+
+        out = householder_deltanet(q, k, v, alphas, betas, chunk_size=self.chunk_size)
+        out = permute_bthd_bhtd(out.view(B, H, T, hd), inverse=True).view(B, T, D)
+        return self.wo(out)
+
+
+class TransformerBlock(Module):
+    def __init__(self, dim: int, n_heads: int, ffn_dim: int, eps: float = 1e-6, mixer: str = "flash"):
+        self.norm1 = RMSNorm(dim, eps=eps)
+        if mixer == "deltanet":
+            self.attn = HouseholderDeltaNetLayer(dim, n_heads)
+        elif mixer == "flash":
+            self.attn = FlashCausalAttention(dim, n_heads)
+        else:
+            raise ValueError(f"Unknown mixer: {mixer} (expected 'flash' or 'deltanet')")
+        self.norm2 = RMSNorm(dim, eps=eps)
+        self.ffn = SwiGLU(dim, ffn_dim)
+
+    def __call__(self, x: Tensor) -> Tensor:
+        h = x + self.attn(self.norm1(x))
+        return h + self.ffn(self.norm2(h))
+
+
+class ColureLLM(Module):
+    """
+    Modern AI Language Model powered by Colure's fused Rust + CUDA kernels:
+    - Architecture modes (`arch`):
+        * "flash":    Pure FlashAttention + RoPE Transformer (Llama-style)
+        * "deltanet": Pure Signed Householder-Gated DeltaNet (O(T) linear time, O(1) state!)
+        * "hybrid":   Interleaved DeltaNet + FlashAttention (3:1 ratio, Jamba/Qwen3-Next style)
+    - Fused RMSNorm, Fused SwiGLU, Fused In-Place Cross-Entropy
+    - Optional Activation Checkpointing (`use_checkpoint=True`)
+    """
+
+    def __init__(
+        self,
+        vocab_size: int,
+        dim: int = 512,
+        n_layers: int = 6,
+        n_heads: int = 8,
+        ffn_dim: Optional[int] = None,
+        use_checkpoint: bool = False,
+        arch: str = "flash",
+    ):
+        self.vocab_size = vocab_size
+        self.dim = dim
+        self.n_layers = n_layers
+        self.n_heads = n_heads
+        self.ffn_dim = ffn_dim if ffn_dim is not None else ((int(dim * 8 / 3) + 63) // 64) * 64
+        self.use_checkpoint = use_checkpoint
+        self.arch = arch
+
+        self.tok_emb = Embedding(vocab_size, dim)
+        self.layers = []
+        for idx in range(n_layers):
+            if arch == "flash":
+                mixer = "flash"
+            elif arch == "deltanet":
+                mixer = "deltanet"
+            elif arch == "hybrid":
+                mixer = "flash" if (idx + 1) % 4 == 0 else "deltanet"
+            else:
+                raise ValueError(f"Unknown arch: {arch}")
+            self.layers.append(TransformerBlock(dim, n_heads, self.ffn_dim, mixer=mixer))
+        self.norm = RMSNorm(dim)
+        self.lm_head = Linear(dim, vocab_size, bias=False)
+
+    def forward(self, input_ids: Tensor) -> Tensor:
+        h = self.tok_emb(input_ids)
+        for layer in self.layers:
+            if self.use_checkpoint:
+                h = checkpoint(layer, h)
+            else:
+                h = layer(h)
+        h = self.norm(h)
+        return self.lm_head(h)
+
+    def __call__(self, input_ids: Tensor, targets: Optional[Tensor] = None):
+        logits = self.forward(input_ids)
+        if targets is None:
+            return logits
+        loss = fused_cross_entropy(logits, targets, inplace_grad=True)
+        return logits, loss
+
+    def generate(self, prompt_ids: List[int], max_new_tokens: int = 32, temperature: float = 0.0) -> List[int]:
+        tokens = list(prompt_ids)
+        with no_grad():
+            for _ in range(max_new_tokens):
+                inp = Tensor.from_numpy(np.array([tokens], dtype=np.int32))
+                logits = self.forward(inp).numpy()[0, -1]
+                if temperature <= 0.0:
+                    next_tok = int(np.argmax(logits))
+                else:
+                    scaled = (logits - np.max(logits)) / temperature
+                    probs = np.exp(scaled)
+                    probs /= np.sum(probs)
+                    next_tok = int(np.random.choice(len(probs), p=probs))
+                tokens.append(next_tok)
+        return tokens

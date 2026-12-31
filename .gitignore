@@ -1,0 +1,8 @@
+/target/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.colure
+*.npz
+.DS_Store

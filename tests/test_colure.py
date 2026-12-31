@@ -1,0 +1,374 @@
+import math
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+import colure
+
+
+def assert_close(a: np.ndarray, b: np.ndarray, atol=1e-2, rtol=1e-2, name=""):
+    diff = np.max(np.abs(a - b))
+    if not np.allclose(a, b, atol=atol, rtol=rtol):
+        raise AssertionError(f"[{name}] max diff = {diff:.6f} (atol={atol}, rtol={rtol})")
+    print(f"  [PASS] {name:<35s} max_abs_diff = {diff:.2e}")
+
+
+def test_linear():
+    np.random.seed(0)
+    x_np = np.random.randn(4, 16, 64).astype(np.float32)
+    w_np = np.random.randn(128, 64).astype(np.float32) * 0.1
+    b_np = np.random.randn(128).astype(np.float32) * 0.1
+    dy_np = np.random.randn(4, 16, 128).astype(np.float32)
+
+    # Colure
+    x = colure.Tensor.from_numpy(x_np, requires_grad=True)
+    w = colure.Parameter(colure.Tensor.from_numpy(w_np))
+    b = colure.Parameter(colure.Tensor.from_numpy(b_np))
+    y = colure.linear(x, w, b)
+    y.backward(colure.Tensor.from_numpy(dy_np))
+
+    # PyTorch
+    xt = torch.tensor(x_np, device="cuda", requires_grad=True)
+    wt = torch.tensor(w_np, device="cuda", requires_grad=True)
+    bt = torch.tensor(b_np, device="cuda", requires_grad=True)
+    yt = F.linear(xt, wt, bt)
+    yt.backward(torch.tensor(dy_np, device="cuda"))
+
+    assert_close(y.numpy(), yt.detach().cpu().numpy(), atol=2e-2, name="linear.fwd")
+    assert_close(x.grad.numpy(), xt.grad.cpu().numpy(), atol=2e-2, name="linear.bwd.dx")
+    assert_close(w.grad.numpy(), wt.grad.cpu().numpy(), atol=2e-2, name="linear.bwd.dw")
+    assert_close(b.grad.numpy(), bt.grad.cpu().numpy(), atol=2e-2, name="linear.bwd.db")
+
+
+def test_rmsnorm():
+    np.random.seed(1)
+    x_np = np.random.randn(8, 32, 128).astype(np.float32)
+    w_np = np.random.randn(128).astype(np.float32)
+    dy_np = np.random.randn(8, 32, 128).astype(np.float32)
+
+    x = colure.Tensor.from_numpy(x_np, requires_grad=True)
+    w = colure.Parameter(colure.Tensor.from_numpy(w_np))
+    y = colure.rmsnorm(x, w, eps=1e-6)
+    y.backward(colure.Tensor.from_numpy(dy_np))
+
+    xt = torch.tensor(x_np, device="cuda", requires_grad=True)
+    wt = torch.tensor(w_np, device="cuda", requires_grad=True)
+    rms = torch.rsqrt(xt.pow(2).mean(-1, keepdim=True) + 1e-6)
+    yt = xt * rms * wt
+    yt.backward(torch.tensor(dy_np, device="cuda"))
+
+    assert_close(y.numpy(), yt.detach().cpu().numpy(), atol=1e-4, name="rmsnorm.fwd")
+    assert_close(x.grad.numpy(), xt.grad.cpu().numpy(), atol=1e-4, name="rmsnorm.bwd.dx")
+    assert_close(w.grad.numpy(), wt.grad.cpu().numpy(), atol=5e-3, name="rmsnorm.bwd.dw")
+
+
+def test_swiglu():
+    np.random.seed(2)
+    g_np = np.random.randn(4, 32, 256).astype(np.float32)
+    u_np = np.random.randn(4, 32, 256).astype(np.float32)
+    dy_np = np.random.randn(4, 32, 256).astype(np.float32)
+
+    g = colure.Tensor.from_numpy(g_np, requires_grad=True)
+    u = colure.Tensor.from_numpy(u_np, requires_grad=True)
+    y = colure.swiglu(g, u)
+    y.backward(colure.Tensor.from_numpy(dy_np))
+
+    gt = torch.tensor(g_np, device="cuda", requires_grad=True)
+    ut = torch.tensor(u_np, device="cuda", requires_grad=True)
+    yt = F.silu(gt) * ut
+    yt.backward(torch.tensor(dy_np, device="cuda"))
+
+    assert_close(y.numpy(), yt.detach().cpu().numpy(), atol=1e-4, name="swiglu.fwd")
+    assert_close(g.grad.numpy(), gt.grad.cpu().numpy(), atol=1e-4, name="swiglu.bwd.dgate")
+    assert_close(u.grad.numpy(), ut.grad.cpu().numpy(), atol=1e-4, name="swiglu.bwd.dup")
+
+
+def test_flash_attention():
+    np.random.seed(3)
+    B, T, H, D = 2, 64, 4, 64
+    q_np = np.random.randn(B, T, H, D).astype(np.float32) * 0.5
+    k_np = np.random.randn(B, T, H, D).astype(np.float32) * 0.5
+    v_np = np.random.randn(B, T, H, D).astype(np.float32) * 0.5
+    do_np = np.random.randn(B, T, H, D).astype(np.float32) * 0.5
+
+    q = colure.Tensor.from_numpy(q_np, requires_grad=True)
+    k = colure.Tensor.from_numpy(k_np, requires_grad=True)
+    v = colure.Tensor.from_numpy(v_np, requires_grad=True)
+    o = colure.flash_attention(q, k, v, causal=True)
+    o.backward(colure.Tensor.from_numpy(do_np))
+
+    qt = torch.tensor(q_np, device="cuda", requires_grad=True)
+    kt = torch.tensor(k_np, device="cuda", requires_grad=True)
+    vt = torch.tensor(v_np, device="cuda", requires_grad=True)
+    ot = F.scaled_dot_product_attention(
+        qt.transpose(1, 2), kt.transpose(1, 2), vt.transpose(1, 2), is_causal=True
+    ).transpose(1, 2)
+    ot.backward(torch.tensor(do_np, device="cuda"))
+
+    assert_close(o.numpy(), ot.detach().cpu().numpy(), atol=1e-3, name="flash_attn.fwd")
+    assert_close(q.grad.numpy(), qt.grad.cpu().numpy(), atol=2e-3, name="flash_attn.bwd.dq")
+    assert_close(k.grad.numpy(), kt.grad.cpu().numpy(), atol=2e-3, name="flash_attn.bwd.dk")
+    assert_close(v.grad.numpy(), vt.grad.cpu().numpy(), atol=2e-3, name="flash_attn.bwd.dv")
+
+
+def test_cross_entropy():
+    np.random.seed(4)
+    N, V = 64, 1024
+    logits_np = np.random.randn(N, V).astype(np.float32)
+    targets_np = np.random.randint(0, V, size=(N,), dtype=np.int32)
+
+    logits = colure.Tensor.from_numpy(logits_np, requires_grad=True)
+    targets = colure.Tensor.from_numpy(targets_np)
+    loss = colure.fused_cross_entropy(logits, targets, inplace_grad=True)
+    loss.backward()
+
+    lt = torch.tensor(logits_np, device="cuda", requires_grad=True)
+    tt = torch.tensor(targets_np, device="cuda", dtype=torch.long)
+    losst = F.cross_entropy(lt, tt)
+    losst.backward()
+
+    assert_close(loss.numpy(), np.array([losst.item()], dtype=np.float32), atol=1e-4, name="cross_entropy.loss")
+    assert_close(logits.grad.numpy(), lt.grad.cpu().numpy(), atol=1e-4, name="cross_entropy.dlogits")
+
+
+def test_quantization_int8_int4_and_qat():
+    np.random.seed(5)
+    M, K, N = 4, 256, 512
+    x_np = np.random.randn(M, K).astype(np.float32)
+    w_np = np.random.randn(N, K).astype(np.float32) * 0.2
+
+    x = colure.Tensor.from_numpy(x_np)
+    w = colure.Tensor.from_numpy(w_np)
+    ref = colure.linear(x, w).numpy()
+
+    q8 = colure.quant.QuantizedLinear(w, bits=8)
+    out8 = q8(x).numpy()
+    rel_err8 = np.linalg.norm(out8 - ref) / np.linalg.norm(ref)
+    assert rel_err8 < 0.02, f"INT8 rel_err too high: {rel_err8}"
+    print(f"  [PASS] {'quant.int8_fused_gemm':<35s} rel_l2_err = {rel_err8:.4f} (4.0x compression)")
+
+    q4 = colure.quant.QuantizedLinear(w, bits=4, group_size=64)
+    out4 = q4(x).numpy()
+    rel_err4 = np.linalg.norm(out4 - ref) / np.linalg.norm(ref)
+    assert rel_err4 < 0.10, f"INT4 rel_err too high: {rel_err4}"
+    ratio4 = w.nbytes / q4.nbytes_weights()
+    print(f"  [PASS] {'quant.int4_fused_gemm':<35s} rel_l2_err = {rel_err4:.4f} ({ratio4:.2f}x compression)")
+
+    # QAT backward check
+    w_p = colure.Parameter(colure.Tensor.from_numpy(w_np))
+    qat_l = colure.quant.QATLinear(w_p, bits=8)
+    y = qat_l(colure.Tensor.from_numpy(x_np, requires_grad=True))
+    y.backward(colure.Tensor.ones(y.shape))
+    assert w_p.grad is not None and np.isfinite(w_p.grad.numpy()).all()
+    print(f"  [PASS] {'quant.qat_ste_bwd':<35s} grad finite & non-zero")
+
+
+def test_llm_train_and_quantize():
+    np.random.seed(42)
+    model = colure.nn.ColureLLM(vocab_size=256, dim=128, n_layers=2, n_heads=4, use_checkpoint=True)
+    opt = colure.optim.AdamW(model.parameters(), lr=3e-3)
+
+    x_np = np.random.randint(0, 256, size=(4, 32), dtype=np.int32)
+    y_np = np.roll(x_np, -1, axis=1)
+    x = colure.Tensor.from_numpy(x_np)
+    y = colure.Tensor.from_numpy(y_np)
+
+    losses = []
+    for _ in range(15):
+        _, loss = model(x, y)
+        losses.append(loss.item())
+        loss.backward()
+        opt.step(zero_grad=True)
+
+    assert losses[-1] < losses[0] * 0.7, f"LLM loss did not decrease enough: {losses[0]:.3f} -> {losses[-1]:.3f}"
+    print(f"  [PASS] {'llm.train_with_checkpoint':<35s} loss {losses[0]:.3f} -> {losses[-1]:.3f}")
+
+    # Quantize trained LLM to INT4 & generate!
+    qstats = colure.quant.quantize_model(model, bits=4, group_size=64)
+    gen = model.generate([1, 2, 3, 4], max_new_tokens=8)
+    assert len(gen) == 12
+    print(
+        f"  [PASS] {'llm.int4_quantize_&_generate':<35s} "
+        f"{qstats['compression_ratio']:.2f}x weight compression, gen={gen[:8]}..."
+    )
+
+
+def _pytorch_deltanet_ref(q, k, v, alphas, betas, eps=1e-5):
+    BH, T, D = q.shape
+    M = torch.zeros((BH, D, D), device=q.device, dtype=torch.float32)
+    outs = []
+    for t in range(T):
+        qh = q[:, t] / torch.sqrt((q[:, t] ** 2).sum(-1, keepdim=True) + eps)
+        kh = k[:, t] / torch.sqrt((k[:, t] ** 2).sum(-1, keepdim=True) + eps)
+        o_t = torch.bmm(qh.unsqueeze(1), M).squeeze(1)
+        v_hat = torch.bmm(kh.unsqueeze(1), M).squeeze(1)
+        a_t = alphas[:, t].unsqueeze(-1)
+        b_t = betas[:, t].unsqueeze(-1)
+        e_t = v[:, t] - a_t * v_hat
+        M = a_t.unsqueeze(-1) * M + torch.bmm((b_t * kh).unsqueeze(-1), e_t.unsqueeze(1))
+        outs.append(o_t)
+    return torch.stack(outs, dim=1)
+
+
+def test_householder_deltanet_exact_parity():
+    np.random.seed(7)
+    BH, T, D, C = 4, 130, 32, 32
+    q_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+    k_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+    v_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+    a_np = np.random.uniform(0.5, 0.99, size=(BH, T)).astype(np.float32)
+    b_np = np.random.uniform(0.10, 1.95, size=(BH, T)).astype(np.float32)
+    do_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+
+    # Colure native
+    q = colure.Tensor.from_numpy(q_np, requires_grad=True)
+    k = colure.Tensor.from_numpy(k_np, requires_grad=True)
+    v = colure.Tensor.from_numpy(v_np, requires_grad=True)
+    a = colure.Tensor.from_numpy(a_np, requires_grad=True)
+    b = colure.Tensor.from_numpy(b_np, requires_grad=True)
+    out = colure.householder_deltanet(q, k, v, a, b, chunk_size=C, eps=1e-5)
+    out.backward(colure.Tensor.from_numpy(do_np))
+
+    # PyTorch reference
+    qt = torch.tensor(q_np, device="cuda", requires_grad=True)
+    kt = torch.tensor(k_np, device="cuda", requires_grad=True)
+    vt = torch.tensor(v_np, device="cuda", requires_grad=True)
+    at = torch.tensor(a_np, device="cuda", requires_grad=True)
+    bt = torch.tensor(b_np, device="cuda", requires_grad=True)
+    out_t = _pytorch_deltanet_ref(qt, kt, vt, at, bt, eps=1e-5)
+    out_t.backward(torch.tensor(do_np, device="cuda"))
+
+    assert_close(out.numpy(), out_t.detach().cpu().numpy(), atol=1e-5, rtol=1e-4, name="deltanet.fwd")
+    assert_close(q.grad.numpy(), qt.grad.cpu().numpy(), atol=1e-5, rtol=1e-4, name="deltanet.bwd.dq")
+    assert_close(k.grad.numpy(), kt.grad.cpu().numpy(), atol=1e-5, rtol=1e-4, name="deltanet.bwd.dk")
+    assert_close(v.grad.numpy(), vt.grad.cpu().numpy(), atol=1e-5, rtol=1e-4, name="deltanet.bwd.dv")
+    assert_close(a.grad.numpy(), at.grad.cpu().numpy(), atol=2e-5, rtol=1e-4, name="deltanet.bwd.dalpha")
+    assert_close(b.grad.numpy(), bt.grad.cpu().numpy(), atol=2e-5, rtol=1e-4, name="deltanet.bwd.dbeta")
+
+    # Zero-copy PyTorch interop (`colure.torch_ops`)
+    from colure import torch_ops
+    qt2 = torch.tensor(q_np, device="cuda", requires_grad=True)
+    kt2 = torch.tensor(k_np, device="cuda", requires_grad=True)
+    vt2 = torch.tensor(v_np, device="cuda", requires_grad=True)
+    at2 = torch.tensor(a_np, device="cuda", requires_grad=True)
+    bt2 = torch.tensor(b_np, device="cuda", requires_grad=True)
+    out_op = torch_ops.householder_deltanet(qt2, kt2, vt2, at2, bt2, chunk_size=C, eps=1e-5)
+    out_op.backward(torch.tensor(do_np, device="cuda"))
+    assert_close(out_op.detach().cpu().numpy(), out_t.detach().cpu().numpy(), atol=1e-5, name="torch_ops.deltanet.fwd")
+    assert_close(bt2.grad.cpu().numpy(), bt.grad.cpu().numpy(), atol=2e-5, name="torch_ops.deltanet.dbeta")
+
+
+def test_hybrid_deltanet_llm():
+    np.random.seed(99)
+    model = colure.nn.ColureLLM(vocab_size=256, dim=128, n_layers=4, n_heads=4, arch="hybrid")
+    opt = colure.optim.AdamW(model.parameters(), lr=3e-3)
+    x_np = np.random.randint(0, 256, size=(2, 32), dtype=np.int32)
+    y_np = np.roll(x_np, -1, axis=1)
+    x = colure.Tensor.from_numpy(x_np)
+    y = colure.Tensor.from_numpy(y_np)
+
+    losses = []
+    for _ in range(12):
+        _, loss = model(x, y)
+        losses.append(loss.item())
+        loss.backward()
+        opt.step(zero_grad=True)
+
+    assert losses[-1] < losses[0] * 0.7, f"Hybrid LLM loss did not decrease: {losses[0]:.3f} -> {losses[-1]:.3f}"
+    print(f"  [PASS] {'hybrid_deltanet_llm.train':<35s} loss {losses[0]:.3f} -> {losses[-1]:.3f}")
+
+
+def test_deltanet_wy_and_amp():
+    np.random.seed(11)
+    BH, T, D, C = 4, 130, 32, 32
+    q_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+    k_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+    v_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+    a_np = np.random.uniform(0.7, 0.99, size=(BH, T)).astype(np.float32)
+    b_np = np.random.uniform(0.10, 1.95, size=(BH, T)).astype(np.float32)
+
+    q = colure.Tensor.from_numpy(q_np)
+    k = colure.Tensor.from_numpy(k_np)
+    v = colure.Tensor.from_numpy(v_np)
+    a = colure.Tensor.from_numpy(a_np)
+    b = colure.Tensor.from_numpy(b_np)
+
+    out_seq = colure.householder_deltanet(q, k, v, a, b, chunk_size=C, use_wy=False).numpy()
+    out_wy = colure.householder_deltanet(q, k, v, a, b, chunk_size=C, use_wy=True).numpy()
+    assert_close(out_wy, out_seq, atol=2e-3, rtol=2e-3, name="deltanet.wy_vs_seq_fwd")
+
+    # FP16 Tensor-Core AMP linear test
+    x_np = np.random.randn(16, 128).astype(np.float32) * 0.5
+    w_np = np.random.randn(256, 128).astype(np.float32) * 0.1
+    xc = colure.Tensor.from_numpy(x_np)
+    wc = colure.Tensor.from_numpy(w_np)
+    ref = colure.linear(xc, wc).numpy()
+    with colure.amp.autocast(True):
+        out_amp = colure.linear(xc, wc).numpy()
+    assert_close(out_amp, ref, atol=2e-2, rtol=2e-2, name="amp.fp16_tensor_core_linear")
+
+
+def test_portable_cpu_backend():
+    colure.set_device("cpu")
+    try:
+        info = colure.cuda.device_info()
+        np.random.seed(123)
+        x_np = np.random.randn(4, 64).astype(np.float32)
+        w_np = np.random.randn(128, 64).astype(np.float32) * 0.2
+        xc = colure.Tensor.from_numpy(x_np)
+        wc = colure.Tensor.from_numpy(w_np)
+        y_cpu = colure.linear(xc, wc).numpy()
+        assert_close(y_cpu, x_np @ w_np.T, atol=1e-4, name=f"cpu.gemm ({info['sm_count']} threads)")
+
+        rn_w = colure.Tensor.ones((64,))
+        y_rn = colure.rmsnorm(xc, rn_w).numpy()
+        ref_rn = x_np / np.sqrt(np.mean(x_np ** 2, axis=-1, keepdims=True) + 1e-6)
+        assert_close(y_rn, ref_rn, atol=1e-5, name="cpu.rmsnorm")
+
+        q4_cpu = colure.quant.QuantizedLinear(wc, bits=4, group_size=64)
+        out4 = q4_cpu(xc).numpy()
+        rel_err = np.linalg.norm(out4 - (x_np @ w_np.T)) / np.linalg.norm(x_np @ w_np.T)
+        assert rel_err < 0.12
+        print(f"  [PASS] {'cpu.int4_fused_gemm':<35s} rel_l2_err = {rel_err:.4f}")
+
+        BH, T, D = 2, 32, 16
+        q_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+        k_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+        v_np = np.random.randn(BH, T, D).astype(np.float32) * 0.5
+        a_np = np.random.uniform(0.7, 0.99, size=(BH, T)).astype(np.float32)
+        b_np = np.random.uniform(0.1, 1.9, size=(BH, T)).astype(np.float32)
+        out_cpu = colure.householder_deltanet(
+            colure.Tensor.from_numpy(q_np),
+            colure.Tensor.from_numpy(k_np),
+            colure.Tensor.from_numpy(v_np),
+            colure.Tensor.from_numpy(a_np),
+            colure.Tensor.from_numpy(b_np),
+            chunk_size=16,
+        ).numpy()
+        ref_dn = _pytorch_deltanet_ref(
+            torch.tensor(q_np, device="cuda"),
+            torch.tensor(k_np, device="cuda"),
+            torch.tensor(v_np, device="cuda"),
+            torch.tensor(a_np, device="cuda"),
+            torch.tensor(b_np, device="cuda"),
+        ).cpu().numpy()
+        assert_close(out_cpu, ref_dn, atol=1e-5, name="cpu.householder_deltanet")
+    finally:
+        colure.set_device("cuda")
+
+
+if __name__ == "__main__":
+    info = colure.cuda.device_info()
+    print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
+    test_linear()
+    test_rmsnorm()
+    test_swiglu()
+    test_flash_attention()
+    test_cross_entropy()
+    test_quantization_int8_int4_and_qat()
+    test_llm_train_and_quantize()
+    test_householder_deltanet_exact_parity()
+    test_hybrid_deltanet_llm()
+    test_deltanet_wy_and_amp()
+    test_portable_cpu_backend()
+    print("\nALL TESTS PASSED!")

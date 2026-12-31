@@ -355,7 +355,7 @@ pub fn flash_attn_bwd(
     let mut scale = scale;
     let mut causal = causal;
 
-    let mut params_dq: [*mut c_void; 13] = [
+    let params_dq: [*mut c_void; 13] = [
         &mut q as *mut _ as *mut c_void,
         &mut k as *mut _ as *mut c_void,
         &mut v as *mut _ as *mut c_void,
@@ -1176,7 +1176,7 @@ pub fn householder_deltanet_wy_fwd(
     let mut q_scaled = rt.allocator.alloc(cd_bytes)?;
     let mut k_decayed = rt.allocator.alloc(cd_bytes)?;
     let mut u_buf = rt.allocator.alloc(cd_bytes)?;
-    let mut wkey_buf = rt.allocator.alloc(cd_bytes)?;
+    let wkey_buf = rt.allocator.alloc(cd_bytes)?;
     let mut w_buf = rt.allocator.alloc(cd_bytes)?;
     let mut tmat_buf = rt.allocator.alloc(cc_bytes)?;
     let mut aqk_buf = rt.allocator.alloc(cc_bytes)?;

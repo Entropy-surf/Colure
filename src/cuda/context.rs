@@ -6,6 +6,7 @@ use super::ffi::*;
 use super::jit::KernelCache;
 
 pub struct CudaRuntime {
+    #[allow(dead_code)]
     pub device: CUdevice,
     pub ctx: CUcontext,
     pub stream: CUstream,

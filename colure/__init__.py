@@ -28,8 +28,37 @@ def get_device() -> str:
     return _core.get_device()
 
 
+class GradScaler:
+    """Dynamic loss scaler for FP16 Tensor-Core AMP training with automatic overflow recovery."""
+
+    def __init__(self, init_scale: float = 1024.0, growth_factor: float = 2.0, backoff_factor: float = 0.5, growth_interval: int = 200):
+        self.scale = float(init_scale)
+        self.growth_factor = float(growth_factor)
+        self.backoff_factor = float(backoff_factor)
+        self.growth_interval = int(growth_interval)
+        self._growth_tracker = 0
+
+    def step(self, optimizer, zero_grad: bool = True) -> bool:
+        import numpy as np
+
+        for p in optimizer.params:
+            if p.grad is not None and not np.isfinite(p.grad.numpy()).all():
+                self.scale = max(1.0, self.scale * self.backoff_factor)
+                self._growth_tracker = 0
+                if zero_grad:
+                    optimizer.zero_grad()
+                return False
+        optimizer.step(zero_grad=zero_grad, grad_scale=1.0 / self.scale)
+        self._growth_tracker += 1
+        if self._growth_tracker >= self.growth_interval:
+            self.scale *= self.growth_factor
+            self._growth_tracker = 0
+        return True
+
+
 class _AmpNamespace:
     autocast = staticmethod(amp_autocast)
+    GradScaler = GradScaler
 
 
 amp = _AmpNamespace()

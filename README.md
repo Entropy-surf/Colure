@@ -1,24 +1,27 @@
-# Colure v0.4.0
+# Colure v0.7.0
 
 **Colure** is the pure-AI successor to [Dark-Forest](https://github.com/Entropy-surf/Dark-Forest) — engineered as a **zero-CUDA-lock-in, hardware-roofline ML framework** that unites the best capabilities of modern ML ecosystems in one cohesive **Rust + JIT CUDA + Multi-Core CPU + WGSL** engine with a Pythonic API:
 
-- **Zero CUDA Lock-In**: Optional `--features cuda` backend, a native **multi-threaded Rust CPU engine** (`colure.set_device("cuda" | "cpu" | "auto")`), and portable **WGSL compute shaders** (`shaders/*.wgsl`) for Vulkan / DX12 / Metal.
+- **Zero CUDA Lock-In**: Optional `--features cuda` backend, a **complete multi-threaded Rust CPU engine** capable of full LLM training, autograd, INT4/INT8 quantization & generation with zero GPU (`colure.set_device("cuda" | "cpu" | "auto")`), and portable **WGSL compute shaders** (`shaders/*.wgsl`) for Vulkan / DX12 / Metal.
 - **Next-Gen Sequence Modeling**: **Chunkwise Tensor-Core WY Signed Householder-Gated DeltaNet** ($\beta \in (0, 2)$, $O(T)$ linear time, $O(1)$ decode state — **beats PyTorch BF16 Flash/cuDNN SDPA at 16K context!**) + zero-atomic $O(T)$-VRAM **Tiled FlashAttention** + **Hybrid LLMs** (`arch="flash" | "deltanet" | "hybrid"`).
 - **Dynamic NVRTC Graph Fusion Compiler** (`colure.jit.fused_expr`): Compiles arbitrary elementwise math expressions into single cached CUDA kernels on the fly (**3.02× faster, 1.50× less VRAM** than eager PyTorch).
 - **First-Class Quantization & PEFT**: Per-channel **INT8**, group-wise packed **INT4** (**6.4× smaller weights**), 128-bit vectorized fused dequant GEMV/GEMM, **QAT (STE)**, **LoRA** (with `.merge()`), and **QLoRA** (4-bit INT4 base + FP32 adapters).
-- **Complete Deep Learning Stack**: Deterministic zero-cycle reverse-mode autograd, **FP16 Tensor-Core AMP** (`colure.amp.autocast()`), **KV-cache + $O(1)$ DeltaNet cached decode**, Activation Checkpointing (`colure.checkpoint`), Fused `AdamW`, `SGD`, `CosineAnnealingLR`, `clip_grad_norm_`, `Conv2d`, `Sequential`, `DataLoader`, binary `colure.save`/`colure.load`, and zero-copy PyTorch interop (`colure.torch_ops`).
+- **Complete Deep Learning Stack**: Deterministic zero-cycle reverse-mode autograd, **FP16 Tensor-Core AMP** (`colure.amp.autocast()` + `GradScaler`), **KV-cache + $O(1)$ DeltaNet cached decode**, Top-K / Top-P (Nucleus) & repetition-penalty sampling, native fused `LayerNorm` & `RMSNorm`, **Byte & trainable BPE Tokenizers** (`colure.tokenizer`), Activation Checkpointing (`colure.checkpoint`), Fused `AdamW`, `SGD`, `CosineAnnealingLR`, `clip_grad_norm_`, `Conv2d`, `Sequential`, `DataLoader`, binary `colure.save`/`colure.load`, and zero-copy PyTorch interop (`colure.torch_ops`).
 
 ## Quick Start
 
 ```powershell
-# 1. Build the Rust + CUDA/CPU core
+# 1. Build the Rust + CUDA/CPU core (0 warnings)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo build --release'
 
-# 2. Run all 44 correctness & parity tests (CUDA + 24-thread CPU + PyTorch parity)
+# 2. Run all 51 correctness & parity tests (CUDA + 24-thread CPU + PyTorch parity)
 $env:PYTHONPATH = "."
 python tests/test_colure.py
 
-# 3. Run all 6 head-to-head roofline benchmarks vs PyTorch
+# 3. Run the full End-to-End Hybrid LLM Demo (BPE -> AMP Train -> Save -> INT4 -> Generate)
+python examples/train_mini_llm.py
+
+# 4. Run all 6 head-to-head roofline benchmarks vs PyTorch
 python benchmarks/bench_vs_pytorch.py
 ```
 

@@ -166,72 +166,43 @@ extern "C" __global__ void deltanet_wy_tri_inv_f32(
     }
 }
 
-// Kernel 3: High-Occupancy Inter-Chunk State Propagation (256 threads = 8 warps per head!)
-// Grid: (BH), Block: (D, 4) -> 4 warps cooperate across C=64 rows & D=64 cols!
-extern "C" __global__ void deltanet_wy_recurrence_f32(
-    const float* __restrict__ K_decayed,   // [BH, num_chunks, C, D]
-    const float* __restrict__ U_in,        // [BH, num_chunks, C, D]
-    const float* __restrict__ Wkey_in,     // [BH, num_chunks, C, D]
-    const float* __restrict__ Chunk_decay, // [BH, num_chunks]
+// Kernel 3: Save M_cur -> M_states[bh, c] and scale M_cur *= Chunk_decay[bh, c] in one tiny pass
+// Grid: (BH), Block: (256)
+extern "C" __global__ void deltanet_wy_save_decay_f32(
+    float* __restrict__ M_cur,             // [BH, D, D]
     float* __restrict__ M_states,          // [BH, num_chunks, D, D]
-    float* __restrict__ W_out,             // [BH, num_chunks, C, D]
-    int BH, int num_chunks, int C, int D
+    const float* __restrict__ Chunk_decay, // [BH, num_chunks]
+    int BH, int num_chunks, int c, int DD
 ) {
     int bh = blockIdx.x;
     if (bh >= BH) return;
-    int col = threadIdx.x; // 0 .. D-1
-    int wy  = threadIdx.y; // 0 .. 3
-    int ny  = blockDim.y;  // 4
-    int tid = wy * D + col;
-    int nthreads = ny * D;
-
-    __shared__ float M[64 * 64]; // 16 KB
-    __shared__ float W_s[64 * 64]; // 16 KB (C=64, D=64)
-
-    for (int i = tid; i < D * D; i += nthreads) M[i] = 0.0f;
-    __syncthreads();
-
-    for (int c = 0; c < num_chunks; ++c) {
-        long long c_idx = (long long)bh * num_chunks + c;
-        float* ms_ptr = M_states + c_idx * D * D;
-        for (int i = tid; i < D * D; i += nthreads) {
-            ms_ptr[i] = M[i];
-        }
-
-        const float* kd_c = K_decayed + c_idx * C * D;
-        const float* u_c  = U_in      + c_idx * C * D;
-        const float* wk_c = Wkey_in   + c_idx * C * D;
-        float* w_c        = W_out     + c_idx * C * D;
-        float decay       = Chunk_decay[c_idx];
-
-        // 1. W[s, col] = U[s, col] - sum_i Wkey[s, i] * M[i, col]  (4x parallel over s!)
-        for (int s = wy; s < C; s += ny) {
-            float dot = 0.0f;
-            const float* wk_s = wk_c + (long long)s * D;
-            #pragma unroll 8
-            for (int i = 0; i < D; ++i) {
-                dot = __fmaf_rn(wk_s[i], M[i * D + col], dot);
-            }
-            float wv = u_c[(long long)s * D + col] - dot;
-            W_s[s * D + col] = wv;
-            w_c[(long long)s * D + col] = wv;
-        }
-        __syncthreads();
-
-        // 2. M[i, col] = decay * M[i, col] + sum_s K_decayed[s, i] * W_s[s, col] (4x parallel over i!)
-        for (int i = wy; i < D; i += ny) {
-            float acc = decay * M[i * D + col];
-            #pragma unroll 8
-            for (int s = 0; s < C; ++s) {
-                acc = __fmaf_rn(kd_c[(long long)s * D + i], W_s[s * D + col], acc);
-            }
-            M[i * D + col] = acc;
-        }
-        __syncthreads();
+    float* m_ptr = M_cur + (long long)bh * DD;
+    float* dst = M_states + ((long long)bh * num_chunks + c) * DD;
+    float decay = Chunk_decay[(long long)bh * num_chunks + c];
+    for (int i = threadIdx.x; i < DD; i += blockDim.x) {
+        float v = m_ptr[i];
+        dst[i] = v;
+        m_ptr[i] = v * decay;
     }
 }
 
-// Kernel 4: Unpack padded [BH, num_chunks, C, D] -> [BH, T, D]
+// Kernel 4: Copy U[bh, c, C, D] -> W[bh, c, C, D] for batched GEMM accumulation W = U - Wkey @ M
+extern "C" __global__ void deltanet_wy_copy_chunk_f32(
+    const float* __restrict__ U_in,
+    float* __restrict__ W_out,
+    int BH, int num_chunks, int c, int CD
+) {
+    int bh = blockIdx.x;
+    if (bh >= BH) return;
+    long long off = ((long long)bh * num_chunks + c) * CD;
+    const float* src = U_in + off;
+    float* dst = W_out + off;
+    for (int i = threadIdx.x; i < CD; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+// Kernel 5: Unpack padded [BH, num_chunks, C, D] -> [BH, T, D]
 extern "C" __global__ void deltanet_wy_unpack_f32(
     const float* __restrict__ src,
     float* __restrict__ dst,
@@ -253,6 +224,7 @@ extern "C" __global__ void deltanet_wy_unpack_f32(
 pub const DELTANET_WY_KERNEL_NAMES: &[&str] = &[
     "deltanet_wy_norm_gate_f32",
     "deltanet_wy_tri_inv_f32",
-    "deltanet_wy_recurrence_f32",
+    "deltanet_wy_save_decay_f32",
+    "deltanet_wy_copy_chunk_f32",
     "deltanet_wy_unpack_f32",
 ];

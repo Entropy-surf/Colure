@@ -357,6 +357,17 @@ def test_portable_cpu_backend():
         colure.set_device("cuda")
 
 
+def test_kv_and_deltanet_cached_decode():
+    np.random.seed(55)
+    for arch in ("flash", "hybrid"):
+        model = colure.nn.ColureLLM(vocab_size=128, dim=64, n_layers=4, n_heads=2, arch=arch)
+        prompt = [1, 5, 9, 13]
+        tok_nocache = model.generate(prompt, max_new_tokens=8, temperature=0.0, use_cache=False)
+        tok_cached = model.generate(prompt, max_new_tokens=8, temperature=0.0, use_cache=True)
+        assert tok_nocache == tok_cached, f"Cached decode mismatch ({arch}): {tok_nocache} != {tok_cached}"
+        print(f"  [PASS] {f'decode.cached_parity ({arch})':<35s} exact match: {tok_cached}")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -371,4 +382,5 @@ if __name__ == "__main__":
     test_hybrid_deltanet_llm()
     test_deltanet_wy_and_amp()
     test_portable_cpu_backend()
+    test_kv_and_deltanet_cached_decode()
     print("\nALL TESTS PASSED!")

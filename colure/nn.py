@@ -5,6 +5,7 @@ from typing import List, Optional
 
 import numpy as np
 
+from . import _core
 from .checkpoint import checkpoint
 from .tensor import (
     Parameter,
@@ -112,7 +113,7 @@ class FlashCausalAttention(Module):
         self.wv = Linear(dim, dim, bias=False)
         self.wo = Linear(dim, dim, bias=False)
 
-    def __call__(self, x: Tensor, pos_offset: int = 0) -> Tensor:
+    def __call__(self, x: Tensor, pos_offset: int = 0, cache: Optional[dict] = None) -> Tensor:
         B, T, D = x.shape
         q = self.wq(x).view(B, T, self.n_heads, self.head_dim)
         k = self.wk(x).view(B, T, self.n_heads, self.head_dim)
@@ -120,6 +121,27 @@ class FlashCausalAttention(Module):
 
         q = rope(q, pos_offset=pos_offset, theta_base=self.rope_theta)
         k = rope(k, pos_offset=pos_offset, theta_base=self.rope_theta)
+
+        if cache is not None:
+            max_t = cache["max_t"]
+            _core.check(
+                _core.lib.colure_kv_cache_update(
+                    k.ptr, v.ptr, cache["k"].ptr, cache["v"].ptr,
+                    B, T, max_t, pos_offset, self.n_heads, self.head_dim,
+                ),
+                "kv_cache_update",
+            )
+            if T == 1:
+                attn_out = Tensor((B, 1, self.n_heads, self.head_dim))
+                scale = 1.0 / math.sqrt(self.head_dim)
+                _core.check(
+                    _core.lib.colure_flash_attn_decode(
+                        q.ptr, cache["k"].ptr, cache["v"].ptr, attn_out.ptr,
+                        B, max_t, pos_offset + 1, self.n_heads, self.head_dim, scale,
+                    ),
+                    "flash_attn_decode",
+                )
+                return self.wo(attn_out.view(B, 1, D))
 
         attn_out = flash_attention(q, k, v, causal=True)
         return self.wo(attn_out.view(B, T, D))
@@ -145,9 +167,26 @@ class HouseholderDeltaNetLayer(Module):
         self.w_beta = Linear(dim, n_heads, bias=True)
         self.wo = Linear(dim, dim, bias=False)
 
-    def __call__(self, x: Tensor) -> Tensor:
+    def __call__(self, x: Tensor, pos_offset: int = 0, cache: Optional[dict] = None) -> Tensor:
         B, T, D = x.shape
         H, hd = self.n_heads, self.head_dim
+
+        if cache is not None and T == 1:
+            # O(1) constant-memory, constant-latency recurrent decode step!
+            q = self.wq(x).view(B * H, hd)
+            k = self.wk(x).view(B * H, hd)
+            v = self.wv(x).view(B * H, hd)
+            alphas = self.w_alpha(x).sigmoid().view(B * H)
+            betas = self.w_beta(x).sigmoid2().view(B * H)
+            out = Tensor((B * H, hd))
+            _core.check(
+                _core.lib.colure_householder_deltanet_step(
+                    q.ptr, k.ptr, v.ptr, alphas.ptr, betas.ptr,
+                    cache["m_state"].ptr, out.ptr, B * H, hd, 1e-5,
+                ),
+                "deltanet_step",
+            )
+            return self.wo(out.view(B, 1, D))
 
         q = permute_bthd_bhtd(self.wq(x).view(B, T, H, hd)).view(B * H, T, hd)
         k = permute_bthd_bhtd(self.wk(x).view(B, T, H, hd)).view(B * H, T, hd)
@@ -164,6 +203,7 @@ class HouseholderDeltaNetLayer(Module):
 
 class TransformerBlock(Module):
     def __init__(self, dim: int, n_heads: int, ffn_dim: int, eps: float = 1e-6, mixer: str = "flash"):
+        self.mixer = mixer
         self.norm1 = RMSNorm(dim, eps=eps)
         if mixer == "deltanet":
             self.attn = HouseholderDeltaNetLayer(dim, n_heads)
@@ -174,8 +214,8 @@ class TransformerBlock(Module):
         self.norm2 = RMSNorm(dim, eps=eps)
         self.ffn = SwiGLU(dim, ffn_dim)
 
-    def __call__(self, x: Tensor) -> Tensor:
-        h = x + self.attn(self.norm1(x))
+    def __call__(self, x: Tensor, pos_offset: int = 0, cache: Optional[dict] = None) -> Tensor:
+        h = x + self.attn(self.norm1(x), pos_offset=pos_offset, cache=cache)
         return h + self.ffn(self.norm2(h))
 
 
@@ -223,13 +263,35 @@ class ColureLLM(Module):
         self.norm = RMSNorm(dim)
         self.lm_head = Linear(dim, vocab_size, bias=False)
 
-    def forward(self, input_ids: Tensor) -> Tensor:
-        h = self.tok_emb(input_ids)
+    def allocate_cache(self, batch_size: int = 1, max_seq_len: int = 2048) -> List[dict]:
+        caches = []
+        hd = self.dim // self.n_heads
         for layer in self.layers:
-            if self.use_checkpoint:
+            if layer.mixer == "flash":
+                caches.append({
+                    "max_t": max_seq_len,
+                    "k": Tensor.zeros((batch_size, max_seq_len, self.n_heads, hd)),
+                    "v": Tensor.zeros((batch_size, max_seq_len, self.n_heads, hd)),
+                })
+            else:
+                caches.append({
+                    "m_state": Tensor.zeros((batch_size * self.n_heads, hd, hd)),
+                })
+        return caches
+
+    def forward(
+        self,
+        input_ids: Tensor,
+        pos_offset: int = 0,
+        caches: Optional[List[dict]] = None,
+    ) -> Tensor:
+        h = self.tok_emb(input_ids)
+        for idx, layer in enumerate(self.layers):
+            layer_cache = caches[idx] if caches is not None else None
+            if self.use_checkpoint and layer_cache is None:
                 h = checkpoint(layer, h)
             else:
-                h = layer(h)
+                h = layer(h, pos_offset=pos_offset, cache=layer_cache)
         h = self.norm(h)
         return self.lm_head(h)
 
@@ -240,9 +302,37 @@ class ColureLLM(Module):
         loss = fused_cross_entropy(logits, targets, inplace_grad=True)
         return logits, loss
 
-    def generate(self, prompt_ids: List[int], max_new_tokens: int = 32, temperature: float = 0.0) -> List[int]:
+    def generate(
+        self,
+        prompt_ids: List[int],
+        max_new_tokens: int = 32,
+        temperature: float = 0.0,
+        use_cache: bool = True,
+    ) -> List[int]:
         tokens = list(prompt_ids)
         with no_grad():
+            if use_cache and _core.get_device() == "cuda":
+                max_seq = len(tokens) + max_new_tokens + 1
+                caches = self.allocate_cache(batch_size=1, max_seq_len=max_seq)
+                # Step-by-step prefill for hybrid/deltanet cache consistency, then O(1) decode!
+                logits = None
+                for pos, tok in enumerate(tokens):
+                    inp = Tensor.from_numpy(np.array([[tok]], dtype=np.int32))
+                    logits = self.forward(inp, pos_offset=pos, caches=caches).numpy()[0, -1]
+                for step in range(max_new_tokens):
+                    if temperature <= 0.0:
+                        next_tok = int(np.argmax(logits))
+                    else:
+                        scaled = (logits - np.max(logits)) / temperature
+                        probs = np.exp(scaled)
+                        probs /= np.sum(probs)
+                        next_tok = int(np.random.choice(len(probs), p=probs))
+                    tokens.append(next_tok)
+                    if step + 1 < max_new_tokens:
+                        inp = Tensor.from_numpy(np.array([[next_tok]], dtype=np.int32))
+                        logits = self.forward(inp, pos_offset=len(tokens) - 1, caches=caches).numpy()[0, -1]
+                return tokens
+
             for _ in range(max_new_tokens):
                 inp = Tensor.from_numpy(np.array([tokens], dtype=np.int32))
                 logits = self.forward(inp).numpy()[0, -1]

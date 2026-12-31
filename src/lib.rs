@@ -1006,3 +1006,102 @@ pub extern "C" fn colure_householder_deltanet_bwd(
         )
     })
 }
+
+#[no_mangle]
+pub extern "C" fn colure_householder_deltanet_step(
+    q: CUdeviceptr,
+    k: CUdeviceptr,
+    v: CUdeviceptr,
+    alphas: CUdeviceptr,
+    betas: CUdeviceptr,
+    m_state: CUdeviceptr,
+    out: CUdeviceptr,
+    bh: c_int,
+    d: c_int,
+    eps: f32,
+) -> c_int {
+    #[cfg(feature = "cuda")]
+    if !is_cpu() {
+        return wrap!({
+            let rt_lock = get_runtime()?;
+            let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+            rt.ensure_current()?;
+            ops::householder_deltanet_step(&mut rt, q, k, v, alphas, betas, m_state, out, bh, d, eps)
+        });
+    }
+    set_error("deltanet_step currently requires CUDA backend".to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn colure_kv_cache_update(
+    k_new: CUdeviceptr,
+    v_new: CUdeviceptr,
+    k_cache: CUdeviceptr,
+    v_cache: CUdeviceptr,
+    b: c_int,
+    t_new: c_int,
+    max_t: c_int,
+    pos_offset: c_int,
+    h: c_int,
+    d: c_int,
+) -> c_int {
+    #[cfg(feature = "cuda")]
+    if !is_cpu() {
+        return wrap!({
+            let rt_lock = get_runtime()?;
+            let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+            rt.ensure_current()?;
+            ops::kv_cache_update(&mut rt, k_new, v_new, k_cache, v_cache, b, t_new, max_t, pos_offset, h, d)
+        });
+    }
+    set_error("kv_cache_update currently requires CUDA backend".to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn colure_flash_attn_decode(
+    q: CUdeviceptr,
+    k_cache: CUdeviceptr,
+    v_cache: CUdeviceptr,
+    o: CUdeviceptr,
+    b: c_int,
+    max_t: c_int,
+    cur_len: c_int,
+    h: c_int,
+    d: c_int,
+    scale: f32,
+) -> c_int {
+    #[cfg(feature = "cuda")]
+    if !is_cpu() {
+        return wrap!({
+            let rt_lock = get_runtime()?;
+            let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+            rt.ensure_current()?;
+            ops::flash_attn_decode(&mut rt, q, k_cache, v_cache, o, b, max_t, cur_len, h, d, scale)
+        });
+    }
+    set_error("flash_attn_decode currently requires CUDA backend".to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn colure_jit_fused_elem(
+    name: *const c_char,
+    expr: *const c_char,
+    in_ptrs: *const CUdeviceptr,
+    n_inputs: c_int,
+    out: CUdeviceptr,
+    n: i64,
+) -> c_int {
+    #[cfg(feature = "cuda")]
+    if !is_cpu() {
+        return wrap!({
+            let name_str = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().map_err(|e| e.to_string())?;
+            let expr_str = unsafe { std::ffi::CStr::from_ptr(expr) }.to_str().map_err(|e| e.to_string())?;
+            let inputs = unsafe { std::slice::from_raw_parts(in_ptrs, n_inputs as usize) };
+            let rt_lock = get_runtime()?;
+            let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+            rt.ensure_current()?;
+            ops::jit_fused_elementwise(&mut rt, name_str, expr_str, inputs, out, n)
+        });
+    }
+    set_error("jit_fused_elem currently requires CUDA backend".to_string())
+}

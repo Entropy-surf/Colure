@@ -284,9 +284,58 @@ extern "C" __global__ void householder_deltanet_bwd_f32(
         }
     }
 }
+// Single-token O(1)-memory recurrent decode step for Signed Householder-Gated DeltaNet!
+// Updates persistent state M[BH, D, D] in-place and produces Out[BH, D] in O(D^2) time.
+extern "C" __global__ void householder_deltanet_step_f32(
+    const float* __restrict__ Q,       // [BH, D]
+    const float* __restrict__ K,       // [BH, D]
+    const float* __restrict__ V,       // [BH, D]
+    const float* __restrict__ Alphas,  // [BH]
+    const float* __restrict__ Betas,   // [BH]
+    float* __restrict__ M_state,       // [BH, D, D] (in-place updated!)
+    float* __restrict__ Out,           // [BH, D]
+    int BH, int D, float eps
+) {
+    int bh = blockIdx.x;
+    if (bh >= BH) return;
+    int tid = threadIdx.x; // 0 .. D-1
+
+    __shared__ float q_hat[64];
+    __shared__ float k_hat[64];
+    __shared__ float red[32];
+
+    const float* q_t = Q + (long long)bh * D;
+    const float* k_t = K + (long long)bh * D;
+    const float* v_t = V + (long long)bh * D;
+    float* m_ptr = M_state + (long long)bh * D * D;
+    float* o_t = Out + (long long)bh * D;
+
+    float qv = q_t[tid];
+    float kv = k_t[tid];
+    q_hat[tid] = qv * rsqrtf(dn_block_sum(qv * qv, red) + eps);
+    k_hat[tid] = kv * rsqrtf(dn_block_sum(kv * kv, red) + eps);
+    __syncthreads();
+
+    float alpha = Alphas[bh];
+    float beta = Betas[bh];
+
+    float o_acc = 0.0f;
+    float vh_acc = 0.0f;
+    for (int i = 0; i < D; ++i) {
+        float mij = m_ptr[i * D + tid];
+        o_acc += q_hat[i] * mij;
+        vh_acc += k_hat[i] * mij;
+    }
+    o_t[tid] = o_acc;
+    float be = beta * (v_t[tid] - alpha * vh_acc);
+    for (int i = 0; i < D; ++i) {
+        m_ptr[i * D + tid] = alpha * m_ptr[i * D + tid] + k_hat[i] * be;
+    }
+}
 "#;
 
 pub const DELTANET_KERNEL_NAMES: &[&str] = &[
     "householder_deltanet_fwd_f32",
     "householder_deltanet_bwd_f32",
+    "householder_deltanet_step_f32",
 ];

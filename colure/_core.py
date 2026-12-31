@@ -184,6 +184,26 @@ lib.colure_householder_deltanet_bwd.argtypes = [
 ]
 lib.colure_householder_deltanet_bwd.restype = c_int
 
+lib.colure_householder_deltanet_step.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int, c_float
+]
+lib.colure_householder_deltanet_step.restype = c_int
+
+lib.colure_kv_cache_update.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_int
+]
+lib.colure_kv_cache_update.restype = c_int
+
+lib.colure_flash_attn_decode.argtypes = [
+    c_ptr, c_ptr, c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_float
+]
+lib.colure_flash_attn_decode.restype = c_int
+
+lib.colure_jit_fused_elem.argtypes = [
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(c_ptr), c_int, c_ptr, c_int64
+]
+lib.colure_jit_fused_elem.restype = c_int
+
 
 def check(code: int, op: str = "") -> None:
     if code != 0:

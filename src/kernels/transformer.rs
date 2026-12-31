@@ -688,6 +688,93 @@ extern "C" __global__ void sum_rows_f32(
     }
     out[col] = s;
 }
+// ============================================================================
+// 8. Incremental KV-Cache Single-Token Decode Attention (Warp-Cooperative)
+// Q: [B, 1, H, D], K_cache/V_cache: [B, max_T, H, D], cur_len: valid KV tokens
+// ============================================================================
+extern "C" __global__ void flash_attn_decode_f32(
+    const float* __restrict__ Q,
+    const float* __restrict__ K_cache,
+    const float* __restrict__ V_cache,
+    float* __restrict__ O,
+    int B, int max_T, int cur_len, int H, int D, float scale
+) {
+    int lane = threadIdx.x; // 0..31
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    if (h >= H || b >= B) return;
+
+    long long stride_t = (long long)H * D;
+    const float* q_ptr = Q + ((long long)b * H + h) * D;
+    float* o_ptr       = O + ((long long)b * H + h) * D;
+    long long kv_base  = (long long)b * max_T * stride_t + (long long)h * D;
+
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float o_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int d = lane + k * 32;
+        if (d < D) q_reg[k] = q_ptr[d];
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+
+    for (int t = 0; t < cur_len; ++t) {
+        const float* k_ptr = K_cache + kv_base + (long long)t * stride_t;
+        const float* v_ptr = V_cache + kv_base + (long long)t * stride_t;
+
+        float dot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int d = lane + k * 32;
+            if (d < D) dot += q_reg[k] * k_ptr[d];
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float m_new = fmaxf(m_i, score);
+        float alpha = __expf(m_i - m_new);
+        float p = __expf(score - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int d = lane + k * 32;
+            if (d < D) o_reg[k] = o_reg[k] * alpha + p * v_ptr[d];
+        }
+    }
+
+    float inv_l = 1.0f / (l_i + 1e-12f);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int d = lane + k * 32;
+        if (d < D) o_ptr[d] = o_reg[k] * inv_l;
+    }
+}
+
+extern "C" __global__ void kv_cache_update_f32(
+    const float* __restrict__ k_new, // [B, T_new, H, D]
+    const float* __restrict__ v_new, // [B, T_new, H, D]
+    float* __restrict__ k_cache,     // [B, max_T, H, D]
+    float* __restrict__ v_cache,     // [B, max_T, H, D]
+    int B, int T_new, int max_T, int pos_offset, int H, int D
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)B * T_new * H * D;
+    if (idx >= total) return;
+    int hd = H * D;
+    int rem = idx % hd;
+    long long bt = idx / hd;
+    int t = bt % T_new;
+    int b = bt / T_new;
+    long long dst_idx = ((long long)b * max_T + (pos_offset + t)) * hd + rem;
+    k_cache[dst_idx] = k_new[idx];
+    v_cache[dst_idx] = v_new[idx];
+}
 "#;
 
 pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
@@ -705,4 +792,6 @@ pub const TRANSFORMER_KERNEL_NAMES: &[&str] = &[
     "embedding_bwd_f32",
     "add_bias_f32",
     "sum_rows_f32",
+    "flash_attn_decode_f32",
+    "kv_cache_update_f32",
 ];

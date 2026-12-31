@@ -1109,7 +1109,8 @@ pub fn householder_deltanet_wy_fwd(
     ensure_all_kernels(rt)?;
     let f_norm = rt.kernels.get("deltanet_wy_norm_gate_f32").unwrap();
     let f_tri = rt.kernels.get("deltanet_wy_tri_inv_f32").unwrap();
-    let f_rec = rt.kernels.get("deltanet_wy_recurrence_f32").unwrap();
+    let f_save_decay = rt.kernels.get("deltanet_wy_save_decay_f32").unwrap();
+    let f_copy_chunk = rt.kernels.get("deltanet_wy_copy_chunk_f32").unwrap();
     let f_unpack = rt.kernels.get("deltanet_wy_unpack_f32").unwrap();
 
     let num_chunks = (t + c - 1) / c;
@@ -1267,23 +1268,93 @@ pub fn householder_deltanet_wy_fwd(
         );
     }
 
-    // 6. High-Occupancy Inter-Chunk State Propagation (4 warps per head, only T/C steps!)
+    // 6. Tensor-Core Strided Batched Inter-Chunk State Propagation (Blackwell TF32 Tensor Cores!)
+    let m_cur_bytes = (bh as usize) * (d as usize) * (d as usize) * 4;
+    let mut m_cur = rt.allocator.alloc(m_cur_bytes)?;
     if res.is_ok() {
-        let mut nc_i = num_chunks;
-        let mut p_rec: [*mut c_void; 10] = [
-            &mut k_decayed as *mut _ as *mut c_void,
-            &mut u_buf as *mut _ as *mut c_void,
-            &mut wkey_buf as *mut _ as *mut c_void,
-            &mut chunk_decay as *mut _ as *mut c_void,
-            &mut m_states as *mut _ as *mut c_void,
-            &mut w_buf as *mut _ as *mut c_void,
-            &mut bh_i as *mut _ as *mut c_void,
-            &mut nc_i as *mut _ as *mut c_void,
-            &mut c_i as *mut _ as *mut c_void,
-            &mut d_i as *mut _ as *mut c_void,
-        ];
-        res = rt.launch(f_rec, (bh as u32, 1, 1), (d as u32, 4, 1), 0, &mut p_rec);
+        res = rt.zero(m_cur, m_cur_bytes);
     }
+    if res.is_ok() {
+        let neg_one: f32 = -1.0;
+        let stride_cd = (num_chunks as i64) * (c as i64) * (d as i64);
+        let stride_dd = (d as i64) * (d as i64);
+        let mut nc_i = num_chunks;
+        let mut dd_i = d * d;
+        let mut cd_i = c * d;
+
+        for chunk in 0..num_chunks {
+            let chunk_byte_off = (chunk as u64) * (c as u64) * (d as u64) * 4;
+            let mut c_cur = chunk;
+
+            // 6a. Copy U[bh, chunk] -> W[bh, chunk]
+            let mut p_cp: [*mut c_void; 6] = [
+                &mut u_buf as *mut _ as *mut c_void,
+                &mut w_buf as *mut _ as *mut c_void,
+                &mut bh_i as *mut _ as *mut c_void,
+                &mut nc_i as *mut _ as *mut c_void,
+                &mut c_cur as *mut _ as *mut c_void,
+                &mut cd_i as *mut _ as *mut c_void,
+            ];
+            res = rt.launch(f_copy_chunk, (bh as u32, 1, 1), (256, 1, 1), 0, &mut p_cp);
+            if res.is_err() { break; }
+
+            // 6b. Tensor-Core GEMM: W[bh, chunk] = U[bh, chunk] - Wkey[bh, chunk] @ M_cur[bh]
+            // Row-major: C[C, D] = -1 * A[C, D] @ B[D, D] + 1 * C[C, D]
+            // Col-major: C^T[D, C] = -1 * B^T[D, D] @ A^T[D, C] + 1 * C^T[D, C]
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                        d, c, d,
+                        &neg_one as *const f32 as *const c_void,
+                        m_cur as *const c_void, CUDA_R_32F, d, stride_dd,
+                        (wkey_buf + chunk_byte_off) as *const c_void, CUDA_R_32F, d, stride_cd,
+                        &one as *const f32 as *const c_void,
+                        (w_buf + chunk_byte_off) as *mut c_void, CUDA_R_32F, d, stride_cd,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "wy_rec_w_gemm",
+            );
+            if res.is_err() { break; }
+
+            // 6c. Save M_cur -> M_states[bh, chunk] and scale M_cur *= Chunk_decay[bh, chunk]
+            let mut p_sd: [*mut c_void; 7] = [
+                &mut m_cur as *mut _ as *mut c_void,
+                &mut m_states as *mut _ as *mut c_void,
+                &mut chunk_decay as *mut _ as *mut c_void,
+                &mut bh_i as *mut _ as *mut c_void,
+                &mut nc_i as *mut _ as *mut c_void,
+                &mut c_cur as *mut _ as *mut c_void,
+                &mut dd_i as *mut _ as *mut c_void,
+            ];
+            res = rt.launch(f_save_decay, (bh as u32, 1, 1), (256, 1, 1), 0, &mut p_sd);
+            if res.is_err() { break; }
+
+            // 6d. Tensor-Core GEMM: M_cur[bh] += K_decayed[bh, chunk]^T @ W[bh, chunk]
+            // Row-major: M[D, D] += K[C, D]^T @ W[C, D]
+            // Col-major: M^T[D, D] += W^T[D, C] @ (K^T)^T[C, D]
+            res = check_cublas(
+                unsafe {
+                    cublasGemmStridedBatchedEx(
+                        rt.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                        d, d, c,
+                        &one as *const f32 as *const c_void,
+                        (w_buf + chunk_byte_off) as *const c_void, CUDA_R_32F, d, stride_cd,
+                        (k_decayed + chunk_byte_off) as *const c_void, CUDA_R_32F, d, stride_cd,
+                        &one as *const f32 as *const c_void,
+                        m_cur as *mut c_void, CUDA_R_32F, d, stride_dd,
+                        bh,
+                        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                },
+                "wy_rec_m_gemm",
+            );
+            if res.is_err() { break; }
+        }
+    }
+    rt.allocator.free(m_cur);
 
     // 7. Tensor-Core Strided Batched GEMM: O_padded = Q_scaled @ M_states + Aqk @ W
     if res.is_ok() {
@@ -1365,4 +1436,175 @@ pub fn householder_deltanet_wy_fwd(
         rt.allocator.free(m_states);
     }
     res
+}
+
+pub fn householder_deltanet_step(
+    rt: &mut CudaRuntime,
+    q: CUdeviceptr,
+    k: CUdeviceptr,
+    v: CUdeviceptr,
+    alphas: CUdeviceptr,
+    betas: CUdeviceptr,
+    m_state: CUdeviceptr,
+    out: CUdeviceptr,
+    bh: i32,
+    d: i32,
+    eps: f32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("householder_deltanet_step_f32").unwrap();
+    let mut q = q;
+    let mut k = k;
+    let mut v = v;
+    let mut alphas = alphas;
+    let mut betas = betas;
+    let mut m_state = m_state;
+    let mut out = out;
+    let mut bh = bh;
+    let mut d = d;
+    let mut eps = eps;
+    let mut params: [*mut c_void; 10] = [
+        &mut q as *mut _ as *mut c_void,
+        &mut k as *mut _ as *mut c_void,
+        &mut v as *mut _ as *mut c_void,
+        &mut alphas as *mut _ as *mut c_void,
+        &mut betas as *mut _ as *mut c_void,
+        &mut m_state as *mut _ as *mut c_void,
+        &mut out as *mut _ as *mut c_void,
+        &mut bh as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+        &mut eps as *mut _ as *mut c_void,
+    ];
+    rt.launch(func, (bh as u32, 1, 1), (d as u32, 1, 1), 0, &mut params)
+}
+
+pub fn kv_cache_update(
+    rt: &mut CudaRuntime,
+    k_new: CUdeviceptr,
+    v_new: CUdeviceptr,
+    k_cache: CUdeviceptr,
+    v_cache: CUdeviceptr,
+    b: i32,
+    t_new: i32,
+    max_t: i32,
+    pos_offset: i32,
+    h: i32,
+    d: i32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("kv_cache_update_f32").unwrap();
+    let total = (b as u64) * (t_new as u64) * (h as u64) * (d as u64);
+    let mut k_new = k_new;
+    let mut v_new = v_new;
+    let mut k_cache = k_cache;
+    let mut v_cache = v_cache;
+    let mut b = b;
+    let mut t_new = t_new;
+    let mut max_t = max_t;
+    let mut pos_offset = pos_offset;
+    let mut h = h;
+    let mut d = d;
+    let mut params: [*mut c_void; 10] = [
+        &mut k_new as *mut _ as *mut c_void,
+        &mut v_new as *mut _ as *mut c_void,
+        &mut k_cache as *mut _ as *mut c_void,
+        &mut v_cache as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut t_new as *mut _ as *mut c_void,
+        &mut max_t as *mut _ as *mut c_void,
+        &mut pos_offset as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+    ];
+    rt.launch(func, (div_ceil(total, 256), 1, 1), (256, 1, 1), 0, &mut params)
+}
+
+pub fn flash_attn_decode(
+    rt: &mut CudaRuntime,
+    q: CUdeviceptr,
+    k_cache: CUdeviceptr,
+    v_cache: CUdeviceptr,
+    o: CUdeviceptr,
+    b: i32,
+    max_t: i32,
+    cur_len: i32,
+    h: i32,
+    d: i32,
+    scale: f32,
+) -> Result<(), String> {
+    ensure_all_kernels(rt)?;
+    let func = rt.kernels.get("flash_attn_decode_f32").unwrap();
+    let mut q = q;
+    let mut k_cache = k_cache;
+    let mut v_cache = v_cache;
+    let mut o = o;
+    let mut b = b;
+    let mut max_t = max_t;
+    let mut cur_len = cur_len;
+    let mut h = h;
+    let mut d = d;
+    let mut scale = scale;
+    let mut params: [*mut c_void; 10] = [
+        &mut q as *mut _ as *mut c_void,
+        &mut k_cache as *mut _ as *mut c_void,
+        &mut v_cache as *mut _ as *mut c_void,
+        &mut o as *mut _ as *mut c_void,
+        &mut b as *mut _ as *mut c_void,
+        &mut max_t as *mut _ as *mut c_void,
+        &mut cur_len as *mut _ as *mut c_void,
+        &mut h as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+        &mut scale as *mut _ as *mut c_void,
+    ];
+    rt.launch(func, (h as u32, b as u32, 1), (32, 1, 1), 0, &mut params)
+}
+
+/// Dynamic NVRTC Elementwise Graph Fusion Compiler (Tinygrad / torch.compile style!)
+/// Compiles any C++ expression over `x0..x{k-1}` into a single cached CUDA kernel.
+pub fn jit_fused_elementwise(
+    rt: &mut CudaRuntime,
+    name: &str,
+    expr: &str,
+    inputs: &[CUdeviceptr],
+    out: CUdeviceptr,
+    n: i64,
+) -> Result<(), String> {
+    if rt.kernels.get(name).is_none() {
+        let mut arg_decls = String::new();
+        let mut loads = String::new();
+        for idx in 0..inputs.len() {
+            arg_decls.push_str(&format!("const float* __restrict__ in{}, ", idx));
+            loads.push_str(&format!("    float x{} = in{}[i];\n", idx, idx));
+        }
+        let src = format!(
+            r#"
+__device__ __forceinline__ float silu(float x) {{ return x / (1.0f + __expf(-x)); }}
+__device__ __forceinline__ float relu(float x) {{ return fmaxf(x, 0.0f); }}
+__device__ __forceinline__ float sigmoid(float x) {{ return 1.0f / (1.0f + __expf(-x)); }}
+__device__ __forceinline__ float gelu(float x) {{ return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x))); }}
+extern "C" __global__ void {name}({arg_decls}float* __restrict__ out, long long n) {{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+{loads}        out[i] = ({expr});
+    }}
+}}
+"#,
+            name = name,
+            arg_decls = arg_decls,
+            loads = loads,
+            expr = expr
+        );
+        rt.kernels.compile_and_register(&src, &[name])?;
+    }
+    let func = rt.kernels.get(name).unwrap();
+    let mut ptrs: Vec<CUdeviceptr> = inputs.to_vec();
+    let mut out_p = out;
+    let mut n_i = n;
+    let mut params: Vec<*mut c_void> = Vec::with_capacity(inputs.len() + 2);
+    for p in ptrs.iter_mut() {
+        params.push(p as *mut CUdeviceptr as *mut c_void);
+    }
+    params.push(&mut out_p as *mut CUdeviceptr as *mut c_void);
+    params.push(&mut n_i as *mut i64 as *mut c_void);
+    rt.launch(func, (div_ceil(n as u64, 256), 1, 1), (256, 1, 1), 0, &mut params)
 }

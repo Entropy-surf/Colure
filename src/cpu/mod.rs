@@ -1502,6 +1502,53 @@ pub fn im2col_f32(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn im2col_f16(
+    x_p: u64,
+    cols_p: u64,
+    b: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    kh: usize,
+    kw: usize,
+    stride: usize,
+    pad: usize,
+    ho: usize,
+    wo: usize,
+) {
+    let (xa, ca) = (x_p as usize, cols_p as usize);
+    let k_dim = c * kh * kw;
+    let total_rows = b * ho * wo;
+    parallel_for(total_rows, |start, end| unsafe {
+        let x = xa as *const f32;
+        let cols = ca as *mut u16;
+        for row in start..end {
+            let ow = row % wo;
+            let tmp = row / wo;
+            let oh = tmp % ho;
+            let bi = tmp / ho;
+            let row_ptr = cols.add(row * k_dim);
+            let mut col = 0usize;
+            for ci in 0..c {
+                for khi in 0..kh {
+                    let ih = (oh * stride + khi) as isize - pad as isize;
+                    for kwi in 0..kw {
+                        let iw = (ow * stride + kwi) as isize - pad as isize;
+                        if ih >= 0 && ih < h as isize && iw >= 0 && iw < w as isize {
+                            let val = *x.add(((bi * c + ci) * h + ih as usize) * w + iw as usize);
+                            *row_ptr.add(col) = f32_to_f16_bits(val);
+                        } else {
+                            *row_ptr.add(col) = 0;
+                        }
+                        col += 1;
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn col2im_f32(
     dcols_p: u64,
     dx_p: u64,

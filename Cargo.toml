@@ -1,6 +1,6 @@
 [package]
 name = "colure_core"
-version = "1.3.0"
+version = "2.0.0"
 edition = "2021"
 description = "Colure: Portable Multi-Backend (CUDA + Multi-Core CPU + WGSL) AI Framework — Pure-AI Successor to Dark-Forest"
 

@@ -714,6 +714,67 @@ def bench_conv2d():
     print(f"  Colure Conv2d (FP16 AMP): {amp_ms:6.2f} ms | Peak VRAM: {amp_vram:6.1f} MB  ({pt_ms/amp_ms:.2f}x speed, {pt_vram/amp_vram:.2f}x less VRAM)")
 
 
+def bench_triple_backend():
+    print("\n" + "=" * 78)
+    print("BENCHMARK 8: Triple-Backend Parity (CUDA vs WGPU Vulkan/DX12 vs 24-Thread CPU)")
+    print("=" * 78)
+    B, T, D = 8, 512, 1024
+    H = 2816
+    x_np = np.random.randn(B, T, D).astype(np.float32)
+    w_np = np.ones(D, dtype=np.float32)
+    g_np = np.random.randn(B, T, H).astype(np.float32)
+    u_np = np.random.randn(B, T, H).astype(np.float32)
+
+    backends = ["cuda"]
+    if colure._core.lib.colure_has_wgpu():
+        backends.append("wgpu")
+    backends.append("cpu")
+
+    rms_ref = None
+    swi_ref = None
+    try:
+        for dev in backends:
+            colure.set_device(dev)
+            info = colure.cuda.device_info()
+            xc = colure.Tensor.from_numpy(x_np)
+            wc = colure.Tensor.from_numpy(w_np)
+            gc_t = colure.Tensor.from_numpy(g_np)
+            uc_t = colure.Tensor.from_numpy(u_np)
+            iters = 30 if dev == "cuda" else 3
+            with colure.no_grad():
+                _ = colure.rmsnorm(xc, wc)
+                colure.cuda.synchronize()
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    yr = colure.rmsnorm(xc, wc)
+                colure.cuda.synchronize()
+                rms_ms = (time.perf_counter() - t0) * 1000 / iters
+                yr_np = yr.numpy()
+
+                _ = colure.swiglu(gc_t, uc_t)
+                colure.cuda.synchronize()
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    ys = colure.swiglu(gc_t, uc_t)
+                colure.cuda.synchronize()
+                swi_ms = (time.perf_counter() - t0) * 1000 / iters
+                ys_np = ys.numpy()
+
+            if rms_ref is None:
+                rms_ref, swi_ref = yr_np, ys_np
+                diff_str = "ref"
+            else:
+                dr = float(np.max(np.abs(yr_np - rms_ref)))
+                ds = float(np.max(np.abs(ys_np - swi_ref)))
+                diff_str = f"max_diff rms={dr:.2e}, swi={ds:.2e}"
+            print(
+                f"  {dev.upper():<5s} | RMSNorm {rms_ms:7.3f} ms | SwiGLU {swi_ms:7.3f} ms | "
+                f"{diff_str} | {info['name']}"
+            )
+    finally:
+        colure.set_device("cuda")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"GPU: {info['name']} | Compute Capability {info['compute_capability'][0]}.{info['compute_capability'][1]} | {info['sm_count']} SMs")
@@ -724,3 +785,4 @@ if __name__ == "__main__":
     bench_long_context_wy_vs_sdpa()
     bench_dynamic_jit_fusion()
     bench_conv2d()
+    bench_triple_backend()

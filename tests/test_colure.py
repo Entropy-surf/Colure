@@ -833,6 +833,72 @@ def test_v130_wgpu_portable_gpu_backend():
         colure.set_device("cuda")
 
 
+def test_v200_fp16_conv2d_flash_attn_and_graph_trainer():
+    np.random.seed(200)
+
+    # 1. Fused im2col_f16 Conv2d under AMP (fwd + dx + dw + db vs PyTorch F.conv2d)
+    x_np = np.random.randn(2, 3, 16, 16).astype(np.float32) * 0.5
+    w_np = np.random.randn(8, 3, 3, 3).astype(np.float32) * 0.2
+    b_np = np.random.randn(8).astype(np.float32) * 0.1
+    dy_np = np.random.randn(2, 8, 16, 16).astype(np.float32) * 0.5
+
+    conv = colure.nn.Conv2d(3, 8, kernel_size=3, stride=1, padding=1, bias=True)
+    conv.weight = colure.Parameter(colure.Tensor.from_numpy(w_np.reshape(8, 27)))
+    conv.bias = colure.Parameter(colure.Tensor.from_numpy(b_np))
+    xc = colure.Tensor.from_numpy(x_np, requires_grad=True)
+    with colure.amp.autocast(True):
+        yc = conv(xc)
+    yc.backward(colure.Tensor.from_numpy(dy_np))
+
+    xt = torch.tensor(x_np, device="cuda", requires_grad=True)
+    wt = torch.tensor(w_np, device="cuda", requires_grad=True)
+    bt = torch.tensor(b_np, device="cuda", requires_grad=True)
+    yt = F.conv2d(xt, wt, bt, stride=1, padding=1)
+    yt.backward(torch.tensor(dy_np, device="cuda"))
+
+    assert_close(yc.numpy(), yt.detach().cpu().numpy(), atol=1e-2, name="conv2d_fp16.fwd")
+    assert_close(xc.grad.numpy(), xt.grad.cpu().numpy(), atol=1e-2, name="conv2d_fp16.bwd.dx")
+    assert_close(conv.weight.grad.numpy(), wt.grad.cpu().numpy().reshape(8, 27), atol=5e-2, name="conv2d_fp16.bwd.dw")
+    assert_close(conv.bias.grad.numpy(), bt.grad.cpu().numpy(), atol=5e-3, name="conv2d_fp16.bwd.db")
+
+    # 2. FP16 Tensor-Core FlashAttention (T=128) under AMP (fwd + dq/dk/dv vs PyTorch SDPA)
+    B_a, T_a, H_a, D_a = 2, 128, 4, 64
+    q_np = np.random.randn(B_a, T_a, H_a, D_a).astype(np.float32) * 0.3
+    k_np = np.random.randn(B_a, T_a, H_a, D_a).astype(np.float32) * 0.3
+    v_np = np.random.randn(B_a, T_a, H_a, D_a).astype(np.float32) * 0.3
+    do_np = np.random.randn(B_a, T_a, H_a, D_a).astype(np.float32) * 0.3
+
+    qc = colure.Tensor.from_numpy(q_np, requires_grad=True)
+    kc = colure.Tensor.from_numpy(k_np, requires_grad=True)
+    vc = colure.Tensor.from_numpy(v_np, requires_grad=True)
+    with colure.amp.autocast(True):
+        oc = colure.flash_attention(qc, kc, vc, causal=True)
+    oc.backward(colure.Tensor.from_numpy(do_np))
+
+    qt = torch.tensor(q_np, device="cuda", requires_grad=True)
+    kt = torch.tensor(k_np, device="cuda", requires_grad=True)
+    vt = torch.tensor(v_np, device="cuda", requires_grad=True)
+    ot = F.scaled_dot_product_attention(
+        qt.transpose(1, 2), kt.transpose(1, 2), vt.transpose(1, 2), is_causal=True
+    ).transpose(1, 2)
+    ot.backward(torch.tensor(do_np, device="cuda"))
+
+    assert_close(oc.numpy(), ot.detach().cpu().numpy(), atol=5e-3, name="flash_attn_fp16.fwd")
+    assert_close(qc.grad.numpy(), qt.grad.cpu().numpy(), atol=5e-3, name="flash_attn_fp16.bwd.dq")
+    assert_close(kc.grad.numpy(), kt.grad.cpu().numpy(), atol=5e-3, name="flash_attn_fp16.bwd.dk")
+    assert_close(vc.grad.numpy(), vt.grad.cpu().numpy(), atol=5e-3, name="flash_attn_fp16.bwd.dv")
+
+    # 3. One-line Trainer(amp=True, use_graph=True)
+    model = colure.create_llm("nano", vocab_size=256, arch="flash")
+    x_i = np.random.randint(0, 256, size=(2, 32), dtype=np.int32)
+    y_i = np.roll(x_i, -1, axis=1)
+    trainer = colure.Trainer(model, lr=4e-3, amp=True, use_graph=True)
+    stats = trainer.fit(colure.Tensor.from_numpy(x_i), colure.Tensor.from_numpy(y_i), steps=10)
+    assert stats["used_cuda_graph"] is True
+    assert stats["losses"][-1] < stats["losses"][0], stats["losses"]
+    print(f"  [PASS] {'trainer.use_graph_amp':<35s} loss {stats['losses'][0]:.3f} -> {stats['losses'][-1]:.3f}, {stats['tok_per_sec']:.0f} tok/s")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -854,4 +920,5 @@ if __name__ == "__main__":
     test_v110_cuda_graphs_conv2d_and_ops()
     test_v120_bf16_fp16_and_tiled_flash_attn2()
     test_v130_wgpu_portable_gpu_backend()
+    test_v200_fp16_conv2d_flash_attn_and_graph_trainer()
     print("\nALL TESTS PASSED!")

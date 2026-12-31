@@ -828,23 +828,7 @@ pub extern "C" fn colure_flash_attn_fwd(
             h as usize,
             d as usize,
             scale,
-            causal != 0,
-        );
-        return 0;
-    }
-    if is_cpu() {
-        cpu::flash_attn_fwd(
-            q,
-            k,
-            v,
-            o,
-            l,
-            b as usize,
-            t as usize,
-            h as usize,
-            d as usize,
-            scale,
-            causal != 0,
+            (causal & 1) != 0,
         );
         return 0;
     }
@@ -890,27 +874,7 @@ pub extern "C" fn colure_flash_attn_bwd(
             h as usize,
             d as usize,
             scale,
-            causal != 0,
-        );
-        return 0;
-    }
-    if is_cpu() {
-        cpu::flash_attn_bwd(
-            q,
-            k,
-            v,
-            o,
-            do_ptr,
-            l,
-            dq,
-            dk,
-            dv,
-            b as usize,
-            t as usize,
-            h as usize,
-            d as usize,
-            scale,
-            causal != 0,
+            (causal & 1) != 0,
         );
         return 0;
     }
@@ -2177,6 +2141,48 @@ pub extern "C" fn colure_im2col_f32(
         let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
         rt.ensure_current()?;
         ops::im2col_f32(&mut rt, x, cols, b, c, h, w, kh, kw, stride, pad, ho, wo)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_im2col_f16(
+    x: CUdeviceptr,
+    cols_f16: CUdeviceptr,
+    b: c_int,
+    c: c_int,
+    h: c_int,
+    w: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride: c_int,
+    pad: c_int,
+    ho: c_int,
+    wo: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::im2col_f16(
+            x,
+            cols_f16,
+            b as usize,
+            c as usize,
+            h as usize,
+            w as usize,
+            kh as usize,
+            kw as usize,
+            stride as usize,
+            pad as usize,
+            ho as usize,
+            wo as usize,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::im2col_f16(
+            &mut rt, x, cols_f16, b, c, h, w, kh, kw, stride, pad, ho, wo,
+        )
     })
 }
 

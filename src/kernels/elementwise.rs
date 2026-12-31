@@ -233,6 +233,43 @@ extern "C" __global__ void im2col_f32(
     }
 }
 
+extern "C" __global__ void im2col_f16(
+    const float* __restrict__ x,
+    unsigned short* __restrict__ cols_f16,
+    int B, int C, int H, int W,
+    int kH, int kW, int stride, int pad,
+    int Ho, int Wo
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long K = (long long)C * kH * kW;
+    long long HW_o = (long long)Ho * Wo;
+    long long total = (long long)B * HW_o * K;
+    if (idx >= total) return;
+
+    int col = idx % K;
+    long long row = idx / K;
+    int ow = row % Wo;
+    long long tmp = row / Wo;
+    int oh = tmp % Ho;
+    int b = tmp / Ho;
+
+    int kw = col % kW;
+    int ckh = col / kW;
+    int kh = ckh % kH;
+    int c = ckh / kH;
+
+    int ih = oh * stride - pad + kh;
+    int iw = ow * stride - pad + kw;
+    if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+        float val = x[(((long long)b * C + c) * H + ih) * W + iw];
+        unsigned short h;
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(val));
+        cols_f16[idx] = h;
+    } else {
+        cols_f16[idx] = 0;
+    }
+}
+
 // Zero-atomic gather col2im: 1 thread per input pixel (b, c, ih, iw)
 extern "C" __global__ void col2im_f32(
     const float* __restrict__ dcols,
@@ -321,6 +358,7 @@ pub const ELEMENTWISE_KERNEL_NAMES: &[&str] = &[
     "transpose_2d_f32",
     "reduce_sum_f32",
     "im2col_f32",
+    "im2col_f16",
     "col2im_f32",
     "nhwc_to_nchw_f32",
     "nchw_to_nhwc_f32",

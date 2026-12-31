@@ -727,16 +727,17 @@ def rope(x: Tensor, pos_offset: int = 0, theta_base: float = 10000.0) -> Tensor:
 
 
 def flash_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool = True) -> Tensor:
-    """Tiled Online-Softmax FlashAttention on [B, T, H, D] with O(T) VRAM (no T*T matrix!)."""
+    """Tiled Online-Softmax FlashAttention on [B, T, H, D] with O(T) VRAM (TF32 or FP16 AMP)."""
     B, T, H, D = q.shape
     scale = 1.0 / math.sqrt(D)
+    flags = (1 if causal else 0) | (2 if _AMP_ENABLED else 0)
     req = (q.requires_grad or k.requires_grad or v.requires_grad) and _GRAD_ENABLED
     out = Tensor(q.shape, requires_grad=req, _parents=(q, k, v) if req else ())
     lse = Tensor((B, H, T)) if req else None
     lse_ptr = lse.ptr if lse is not None else 0
     _core.check(
         _core.lib.colure_flash_attn_fwd(
-            q.ptr, k.ptr, v.ptr, out.ptr, lse_ptr, B, T, H, D, scale, 1 if causal else 0
+            q.ptr, k.ptr, v.ptr, out.ptr, lse_ptr, B, T, H, D, scale, flags
         ),
         "flash_attn_fwd",
     )
@@ -749,7 +750,7 @@ def flash_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool = True) -> Ten
             _core.check(
                 _core.lib.colure_flash_attn_bwd(
                     q.ptr, k.ptr, v.ptr, out_saved.ptr, dy.ptr, lse.ptr,
-                    dq.ptr, dk.ptr, dv.ptr, B, T, H, D, scale, 1 if causal else 0
+                    dq.ptr, dk.ptr, dv.ptr, B, T, H, D, scale, flags
                 ),
                 "flash_attn_bwd",
             )
@@ -1153,16 +1154,30 @@ def conv2d(
         or (bias is not None and bias.requires_grad)
     ) and _GRAD_ENABLED
     parents = [x, weight] + ([bias] if bias is not None else [])
-    cols = Tensor((M, K))
-    _core.check(
-        _core.lib.colure_im2col_f32(x.ptr, cols.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo),
-        "conv2d_im2col",
-    )
-
-    out_nhwc = Tensor((M, N))
     use_amp = _AMP_ENABLED
-    gemm_fn = _core.lib.colure_gemm_fp16_tc if use_amp else _core.lib.colure_gemm_f32
-    _core.check(gemm_fn(cols.ptr, weight.ptr, out_nhwc.ptr, M, N, K, 0, 1, 1.0, 0.0), "conv2d_gemm")
+    out_nhwc = Tensor((M, N))
+
+    if use_amp:
+        cols_f16 = Tensor((M, K), dtype="float16")
+        _core.check(
+            _core.lib.colure_im2col_f16(x.ptr, cols_f16.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo),
+            "conv2d_im2col_f16",
+        )
+        w_f16 = Tensor(weight.shape, dtype="float16")
+        _core.check(_core.lib.colure_cast_f32_to_f16(weight.ptr, w_f16.ptr, weight.numel), "conv2d_w_f16")
+        _core.check(
+            _core.lib.colure_gemm_fp16(cols_f16.ptr, w_f16.ptr, out_nhwc.ptr, M, N, K, 0, 1, 1.0, 0.0, 0),
+            "conv2d_gemm_f16",
+        )
+        cols = cols_f16
+    else:
+        cols = Tensor((M, K))
+        _core.check(
+            _core.lib.colure_im2col_f32(x.ptr, cols.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo),
+            "conv2d_im2col",
+        )
+        _core.check(_core.lib.colure_gemm_f32(cols.ptr, weight.ptr, out_nhwc.ptr, M, N, K, 0, 1, 1.0, 0.0), "conv2d_gemm")
+
     if bias is not None:
         _core.check(_core.lib.colure_add_bias(out_nhwc.ptr, bias.ptr, M, N), "conv2d_add_bias")
 
@@ -1171,38 +1186,66 @@ def conv2d(
 
     if req:
         saved_cols = cols if weight.requires_grad else None
+        saved_w_f16 = w_f16 if use_amp else None
 
         def _bwd(dy: Tensor):
-            bwd_gemm = _core.lib.colure_gemm_fp16_tc if use_amp else _core.lib.colure_gemm_f32
             dy_nhwc = Tensor((M, N))
             _core.check(
                 _core.lib.colure_nchw_to_nhwc_f32(dy.ptr, dy_nhwc.ptr, B, Ho * Wo, C_out),
                 "conv2d_bwd_nchw_nhwc",
             )
-            if x.requires_grad:
-                dcols = Tensor((M, K))
-                _core.check(
-                    bwd_gemm(dy_nhwc.ptr, weight.ptr, dcols.ptr, M, K, N, 0, 0, 1.0, 0.0),
-                    "conv2d_bwd_dcols",
-                )
-                dx = Tensor((B, C_in, H, W))
-                _core.check(
-                    _core.lib.colure_col2im_f32(
-                        dcols.ptr, dx.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo
-                    ),
-                    "conv2d_bwd_col2im",
-                )
-                x._accum_grad(dx)
-            if weight.requires_grad:
-                if weight.grad is None:
-                    weight.grad = Tensor(weight.shape)
-                    beta = 0.0
-                else:
-                    beta = 1.0
-                _core.check(
-                    bwd_gemm(dy_nhwc.ptr, saved_cols.ptr, weight.grad.ptr, N, K, M, 1, 0, 1.0, beta),
-                    "conv2d_bwd_dw",
-                )
+            if use_amp:
+                dy_f16 = Tensor((M, N), dtype="float16")
+                _core.check(_core.lib.colure_cast_f32_to_f16(dy_nhwc.ptr, dy_f16.ptr, M * N), "conv2d_bwd_dy_f16")
+                if x.requires_grad:
+                    dcols = Tensor((M, K))
+                    _core.check(
+                        _core.lib.colure_gemm_fp16(dy_f16.ptr, saved_w_f16.ptr, dcols.ptr, M, K, N, 0, 0, 1.0, 0.0, 0),
+                        "conv2d_bwd_dcols_f16",
+                    )
+                    dx = Tensor((B, C_in, H, W))
+                    _core.check(
+                        _core.lib.colure_col2im_f32(
+                            dcols.ptr, dx.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo
+                        ),
+                        "conv2d_bwd_col2im",
+                    )
+                    x._accum_grad(dx)
+                if weight.requires_grad:
+                    if weight.grad is None:
+                        weight.grad = Tensor(weight.shape)
+                        beta = 0.0
+                    else:
+                        beta = 1.0
+                    _core.check(
+                        _core.lib.colure_gemm_fp16(dy_f16.ptr, saved_cols.ptr, weight.grad.ptr, N, K, M, 1, 0, 1.0, beta, 0),
+                        "conv2d_bwd_dw_f16",
+                    )
+            else:
+                if x.requires_grad:
+                    dcols = Tensor((M, K))
+                    _core.check(
+                        _core.lib.colure_gemm_f32(dy_nhwc.ptr, weight.ptr, dcols.ptr, M, K, N, 0, 0, 1.0, 0.0),
+                        "conv2d_bwd_dcols",
+                    )
+                    dx = Tensor((B, C_in, H, W))
+                    _core.check(
+                        _core.lib.colure_col2im_f32(
+                            dcols.ptr, dx.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo
+                        ),
+                        "conv2d_bwd_col2im",
+                    )
+                    x._accum_grad(dx)
+                if weight.requires_grad:
+                    if weight.grad is None:
+                        weight.grad = Tensor(weight.shape)
+                        beta = 0.0
+                    else:
+                        beta = 1.0
+                    _core.check(
+                        _core.lib.colure_gemm_f32(dy_nhwc.ptr, saved_cols.ptr, weight.grad.ptr, N, K, M, 1, 0, 1.0, beta),
+                        "conv2d_bwd_dw",
+                    )
             if bias is not None and bias.requires_grad:
                 db = Tensor(bias.shape)
                 _core.check(_core.lib.colure_sum_rows(dy_nhwc.ptr, db.ptr, M, N), "conv2d_bwd_db")

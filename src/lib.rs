@@ -2284,7 +2284,12 @@ pub extern "C" fn colure_fill_from_scalar_f32(
 }
 
 #[no_mangle]
-pub extern "C" fn colure_add_scalar_f32(x: CUdeviceptr, val: f32, out: CUdeviceptr, n: i64) -> c_int {
+pub extern "C" fn colure_add_scalar_f32(
+    x: CUdeviceptr,
+    val: f32,
+    out: CUdeviceptr,
+    n: i64,
+) -> c_int {
     if is_cpu() {
         cpu::add_scalar_f32(x, val, out, n as usize);
         return 0;
@@ -2298,7 +2303,12 @@ pub extern "C" fn colure_add_scalar_f32(x: CUdeviceptr, val: f32, out: CUdevicep
 }
 
 #[no_mangle]
-pub extern "C" fn colure_div_f32(a: CUdeviceptr, b: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+pub extern "C" fn colure_div_f32(
+    a: CUdeviceptr,
+    b: CUdeviceptr,
+    out: CUdeviceptr,
+    n: i64,
+) -> c_int {
     if is_cpu() {
         cpu::div_f32(a, b, out, n as usize);
         return 0;
@@ -2462,9 +2472,7 @@ pub extern "C" fn colure_col2im_f32(
         let rt_lock = get_runtime()?;
         let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
         rt.ensure_current()?;
-        ops::col2im_f32(
-            &mut rt, dcols, dx, b, c, h, w, kh, kw, stride, pad, ho, wo,
-        )
+        ops::col2im_f32(&mut rt, dcols, dx, b, c, h, w, kh, kw, stride, pad, ho, wo)
     })
 }
 

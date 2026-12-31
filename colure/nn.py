@@ -345,3 +345,65 @@ class ColureLLM(Module):
                     next_tok = int(np.random.choice(len(probs), p=probs))
                 tokens.append(next_tok)
         return tokens
+
+
+class Sequential(Module):
+    def __init__(self, *layers):
+        self.layers = list(layers)
+
+    def __call__(self, x: Tensor) -> Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class Conv2d(Module):
+    """2D Convolution powered by Colure's Tensor-Core Linear GEMM (im2col + GEMM)."""
+
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, bias: bool = True):
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.k = kernel_size
+        self.stride = stride
+        self.padding = padding
+        fan_in = in_channels * kernel_size * kernel_size
+        self.weight = Parameter(Tensor.randn((out_channels, fan_in), std=1.0 / math.sqrt(fan_in)))
+        self.bias = Parameter(Tensor.zeros((out_channels,))) if bias else None
+
+    def __call__(self, x: Tensor) -> Tensor:
+        # x: [B, C, H, W] -> im2col [B * H_out * W_out, C*k*k] -> Tensor-Core GEMM -> [B, out_C, H_out, W_out]
+        x_np = x.numpy()
+        B, C, H, W = x_np.shape
+        if self.padding > 0:
+            x_np = np.pad(x_np, ((0, 0), (0, 0), (self.padding, self.padding), (self.padding, self.padding)))
+        Hp, Wp = x_np.shape[2], x_np.shape[3]
+        Ho = (Hp - self.k) // self.stride + 1
+        Wo = (Wp - self.k) // self.stride + 1
+        cols = np.empty((B, Ho, Wo, C, self.k, self.k), dtype=np.float32)
+        for i in range(self.k):
+            i_max = i + self.stride * Ho
+            for j in range(self.k):
+                j_max = j + self.stride * Wo
+                cols[:, :, :, :, i, j] = x_np[:, :, i:i_max:self.stride, j:j_max:self.stride].transpose(0, 2, 3, 1)
+        cols_2d = Tensor.from_numpy(cols.reshape(B * Ho * Wo, C * self.k * self.k))
+        out_2d = linear(cols_2d, self.weight, self.bias)
+        out_np = out_2d.numpy().reshape(B, Ho, Wo, self.out_channels).transpose(0, 3, 1, 2)
+        return Tensor.from_numpy(np.ascontiguousarray(out_np))
+
+
+def mse_loss(pred: Tensor, target: Tensor) -> Tensor:
+    """Mean Squared Error loss with full reverse-mode autograd."""
+    diff = pred - target
+    sq = diff * diff
+    arr = sq.numpy()
+    val = float(arr.mean())
+    req = pred.requires_grad
+    out = Tensor.from_numpy(np.array([val], dtype=np.float32), requires_grad=req)
+    if req:
+        out._parents = (pred,)
+        scale = 2.0 / float(pred.numel)
+        def _bwd(_g):
+            grad = Tensor.from_numpy((diff.numpy() * scale).astype(np.float32))
+            pred._accum_grad(grad)
+        out._backward_fn = _bwd
+    return out

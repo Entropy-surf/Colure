@@ -1,4 +1,5 @@
-from . import _core, checkpoint, nn, optim, quant
+from . import _core, checkpoint, data, io, jit, nn, optim, peft, quant
+from .io import load, load_state_dict, save, state_dict
 from .tensor import (
     Parameter,
     Tensor,
@@ -85,6 +86,17 @@ __all__ = [
     "nn",
     "optim",
     "quant",
+    "peft",
+    "jit",
+    "io",
+    "data",
+    "save",
+    "load",
+    "state_dict",
+    "load_state_dict",
     "checkpoint",
+    "amp",
+    "set_device",
+    "get_device",
     "cuda",
 ]

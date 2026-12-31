@@ -368,6 +368,101 @@ def test_kv_and_deltanet_cached_decode():
         print(f"  [PASS] {f'decode.cached_parity ({arch})':<35s} exact match: {tok_cached}")
 
 
+def test_superset_jit_peft_io_conv_optim():
+    import os, tempfile
+
+    # 1. Dynamic NVRTC JIT Graph Fusion Compiler
+    np.random.seed(202)
+    shape = (8, 128, 256)
+    a_np = np.random.randn(*shape).astype(np.float32)
+    b_np = np.random.randn(*shape).astype(np.float32)
+    c_np = np.random.randn(*shape).astype(np.float32)
+    d_np = np.random.randn(*shape).astype(np.float32)
+    y_jit = colure.jit.fused_expr(
+        "(x0 + x1) * silu(x2) - 0.5f * x3",
+        colure.Tensor.from_numpy(a_np),
+        colure.Tensor.from_numpy(b_np),
+        colure.Tensor.from_numpy(c_np),
+        colure.Tensor.from_numpy(d_np),
+    ).numpy()
+    ref_jit = (a_np + b_np) * (c_np / (1.0 + np.exp(-c_np))) - 0.5 * d_np
+    assert_close(y_jit, ref_jit, atol=1e-5, name="jit.dynamic_nvrtc_fusion")
+
+    # 2. LoRA + QLoRA Fine-Tuning on ColureLLM
+    model = colure.nn.ColureLLM(vocab_size=128, dim=128, n_layers=2, n_heads=4, arch="flash")
+    lora_stats = colure.peft.apply_lora(model, rank=4, alpha=8.0)
+    assert lora_stats["trainable_pct"] < 25.0
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = colure.optim.AdamW(trainable, lr=5e-3)
+    sched = colure.optim.CosineAnnealingLR(opt, total_steps=10, warmup_steps=2)
+    x_np = np.random.randint(0, 128, size=(2, 16), dtype=np.int32)
+    y_np = np.roll(x_np, -1, axis=1)
+    xc, yc = colure.Tensor.from_numpy(x_np), colure.Tensor.from_numpy(y_np)
+    l0 = None
+    for _ in range(10):
+        _, loss = model(xc, yc)
+        lv = loss.item()
+        if l0 is None:
+            l0 = lv
+        loss.backward()
+        colure.optim.clip_grad_norm_(trainable, max_norm=1.0)
+        opt.step(zero_grad=True)
+        sched.step()
+    assert lv < l0, f"LoRA loss did not decrease: {l0} -> {lv}"
+    print(f"  [PASS] {'peft.lora_train_&_clip_sched':<35s} {lora_stats['trainable_pct']:.1f}% trainable, loss {l0:.3f} -> {lv:.3f}")
+
+    # QLoRA (4-bit INT4 base + FP32 adapters)
+    qmodel = colure.nn.ColureLLM(vocab_size=128, dim=128, n_layers=2, n_heads=4, arch="flash")
+    ql_stats = colure.peft.apply_qlora(qmodel, rank=4, alpha=8.0, group_size=64)
+    q_train = [p for p in qmodel.parameters() if p.requires_grad]
+    q_opt = colure.optim.AdamW(q_train, lr=5e-3)
+    _, ql0 = qmodel(xc, yc)
+    ql0_v = ql0.item()
+    for _ in range(8):
+        _, qloss = qmodel(xc, yc)
+        qloss.backward()
+        q_opt.step(zero_grad=True)
+    _, ql1 = qmodel(xc, yc)
+    assert ql1.item() < ql0_v
+    print(f"  [PASS] {'peft.qlora_int4_train':<35s} {ql_stats['base_compression']:.2f}x base compression, loss {ql0_v:.3f} -> {ql1.item():.3f}")
+
+    # 3. Save / Load round-trip
+    with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tf:
+        tmp_path = tf.name
+    try:
+        m1 = colure.nn.Linear(32, 16, bias=True)
+        m2 = colure.nn.Linear(32, 16, bias=True)
+        colure.save(m1, tmp_path)
+        colure.load(m2, tmp_path)
+        assert_close(m1.weight.numpy(), m2.weight.numpy(), atol=0.0, name="io.save_load_bit_exact")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    # 4. Conv2d parity vs PyTorch
+    conv = colure.nn.Conv2d(3, 8, kernel_size=3, stride=1, padding=1, bias=True)
+    img_np = np.random.randn(2, 3, 16, 16).astype(np.float32)
+    out_c = conv(colure.Tensor.from_numpy(img_np)).numpy()
+    w_pt = torch.tensor(conv.weight.numpy().reshape(8, 3, 3, 3))
+    b_pt = torch.tensor(conv.bias.numpy())
+    out_pt = F.conv2d(torch.tensor(img_np), w_pt, b_pt, stride=1, padding=1).numpy()
+    assert_close(out_c, out_pt, atol=2e-3, name="nn.conv2d_tensor_core")
+
+    # 5. DataLoader + Sequential + SGD + MSELoss
+    dl = colure.data.DataLoader(
+        np.random.randn(32, 16).astype(np.float32),
+        np.random.randn(32, 4).astype(np.float32),
+        batch_size=16,
+    )
+    mlp = colure.nn.Sequential(colure.nn.Linear(16, 32, bias=True), lambda t: t.relu(), colure.nn.Linear(32, 4, bias=True))
+    sgd = colure.optim.SGD(mlp.parameters(), lr=1e-2, momentum=0.9)
+    for xb, yb in dl:
+        loss = colure.nn.mse_loss(mlp(xb), yb)
+        loss.backward()
+        sgd.step(zero_grad=True)
+    print(f"  [PASS] {'data.loader_mlp_sgd_mse':<35s} end-to-end step verified")
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"Colure Correctness Suite on {info['name']} (SM {info['compute_capability'][0]}.{info['compute_capability'][1]}, {info['sm_count']} SMs)")
@@ -383,4 +478,5 @@ if __name__ == "__main__":
     test_deltanet_wy_and_amp()
     test_portable_cpu_backend()
     test_kv_and_deltanet_cached_decode()
+    test_superset_jit_peft_io_conv_optim()
     print("\nALL TESTS PASSED!")

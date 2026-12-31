@@ -49,3 +49,84 @@ class AdamW:
     def zero_grad(self) -> None:
         for p in self.params:
             p.zero_grad()
+
+
+class SGD:
+    """Momentum SGD optimizer with decoupled weight decay."""
+
+    def __init__(
+        self,
+        params: Iterable[Parameter],
+        lr: float = 1e-2,
+        momentum: float = 0.9,
+        weight_decay: float = 0.0,
+    ):
+        self.params: List[Parameter] = list(params)
+        self.lr = float(lr)
+        self.momentum = float(momentum)
+        self.weight_decay = float(weight_decay)
+        self.vel: List[Tensor] = [Tensor.zeros(p.shape) for p in self.params]
+
+    def step(self, zero_grad: bool = True) -> None:
+        import numpy as np
+
+        for p, v in zip(self.params, self.vel):
+            if p.grad is None:
+                continue
+            g = p.grad.numpy()
+            w = p.numpy()
+            if self.weight_decay > 0.0:
+                g = g + self.weight_decay * w
+            vn = self.momentum * v.numpy() + g
+            w = w - self.lr * vn
+            _core.check(_core.lib.colure_htod(v.ptr, np.ascontiguousarray(vn, dtype=np.float32).ctypes.data, v.nbytes), "sgd_v")
+            _core.check(_core.lib.colure_htod(p.ptr, np.ascontiguousarray(w, dtype=np.float32).ctypes.data, p.nbytes), "sgd_p")
+            if zero_grad:
+                p.zero_grad()
+
+    def zero_grad(self) -> None:
+        for p in self.params:
+            p.zero_grad()
+
+
+class CosineAnnealingLR:
+    """Linear warmup + cosine decay LR scheduler."""
+
+    def __init__(self, optimizer, total_steps: int, warmup_steps: int = 0, min_lr: float = 0.0):
+        self.optimizer = optimizer
+        self.base_lr = float(optimizer.lr)
+        self.total_steps = max(int(total_steps), 1)
+        self.warmup_steps = int(warmup_steps)
+        self.min_lr = float(min_lr)
+        self.cur_step = 0
+
+    def step(self) -> float:
+        import math
+
+        self.cur_step += 1
+        if self.cur_step <= self.warmup_steps and self.warmup_steps > 0:
+            lr = self.base_lr * (self.cur_step / self.warmup_steps)
+        else:
+            prog = min(1.0, (self.cur_step - self.warmup_steps) / max(self.total_steps - self.warmup_steps, 1))
+            lr = self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (1.0 + math.cos(math.pi * prog))
+        self.optimizer.lr = lr
+        return lr
+
+
+def clip_grad_norm_(params: Iterable[Parameter], max_norm: float) -> float:
+    """Computes global L2 gradient norm and scales gradients in-place if norm > max_norm."""
+    import math
+    import numpy as np
+
+    plist = [p for p in params if p.grad is not None]
+    total_sq = 0.0
+    for p in plist:
+        g = p.grad.numpy()
+        total_sq += float(np.sum(g * g))
+    norm = math.sqrt(total_sq)
+    if norm > max_norm and norm > 1e-12:
+        scale = max_norm / norm
+        for p in plist:
+            g = (p.grad.numpy() * scale).astype(np.float32)
+            _core.check(_core.lib.colure_htod(p.grad.ptr, g.ctypes.data, p.grad.nbytes), "clip_grad")
+    return norm

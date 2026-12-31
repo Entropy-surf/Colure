@@ -481,6 +481,56 @@ def bench_long_context_wy_vs_sdpa():
         )
 
 
+def bench_dynamic_jit_fusion():
+    print("\n" + "=" * 78)
+    print("BENCHMARK 6: Dynamic NVRTC Graph Fusion — Colure JIT vs Eager PyTorch")
+    print("=" * 78)
+    shape = (16, 512, 1024)
+    a_np = np.random.randn(*shape).astype(np.float32)
+    b_np = np.random.randn(*shape).astype(np.float32)
+    c_np = np.random.randn(*shape).astype(np.float32)
+    d_np = np.random.randn(*shape).astype(np.float32)
+
+    at = torch.tensor(a_np, device="cuda")
+    bt = torch.tensor(b_np, device="cuda")
+    ct = torch.tensor(c_np, device="cuda")
+    dt = torch.tensor(d_np, device="cuda")
+    torch.cuda.reset_peak_memory_stats()
+    for _ in range(5):
+        _ = (at + bt) * F.silu(ct) - 0.5 * dt
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(50):
+        _ = (at + bt) * F.silu(ct) - 0.5 * dt
+    torch.cuda.synchronize()
+    pt_ms = (time.perf_counter() - t0) * 1000 / 50
+    pt_vram = torch.cuda.max_memory_allocated() / 1e6
+    del at, bt, ct, dt
+    torch.cuda.empty_cache()
+
+    ac = colure.Tensor.from_numpy(a_np)
+    bc = colure.Tensor.from_numpy(b_np)
+    cc = colure.Tensor.from_numpy(c_np)
+    dc = colure.Tensor.from_numpy(d_np)
+    colure.cuda.reset_peak_memory_stats()
+    expr = "(x0 + x1) * silu(x2) - 0.5f * x3"
+    for _ in range(5):
+        _ = colure.jit.fused_expr(expr, ac, bc, cc, dc)
+    colure.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(50):
+        _ = colure.jit.fused_expr(expr, ac, bc, cc, dc)
+    colure.cuda.synchronize()
+    co_ms = (time.perf_counter() - t0) * 1000 / 50
+    co_vram = colure.cuda.max_memory_allocated() / 1e6
+    print(
+        f"  Fused 4-op chain [16,512,1024]: "
+        f"PyTorch {pt_ms:6.3f} ms ({pt_vram:5.1f} MB) | "
+        f"Colure JIT {co_ms:6.3f} ms ({co_vram:5.1f} MB) -> "
+        f"{pt_ms/co_ms:.2f}x faster, {pt_vram/co_vram:.2f}x less VRAM"
+    )
+
+
 if __name__ == "__main__":
     info = colure.cuda.device_info()
     print(f"GPU: {info['name']} | Compute Capability {info['compute_capability'][0]}.{info['compute_capability'][1]} | {info['sm_count']} SMs")
@@ -489,3 +539,4 @@ if __name__ == "__main__":
     bench_quantized_decode()
     bench_householder_deltanet()
     bench_long_context_wy_vs_sdpa()
+    bench_dynamic_jit_fusion()

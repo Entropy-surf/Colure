@@ -1827,3 +1827,683 @@ pub extern "C" fn colure_concat_qkv_rope_bwd(
         )
     })
 }
+
+// ============================================================================
+// CUDA Graphs
+// ============================================================================
+#[no_mangle]
+pub extern "C" fn colure_graph_begin_capture() -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        kernels::ensure_all_kernels(&mut rt)?;
+        rt.graph_begin_capture()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_end_capture(out_handle: *mut u64) -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        let handle = rt.graph_end_capture()?;
+        if !out_handle.is_null() {
+            unsafe {
+                *out_handle = handle;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_abort_capture() -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        rt.graph_abort_capture();
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_launch(handle: u64) -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        rt.graph_launch(handle)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_destroy(handle: u64) -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        rt.graph_destroy(handle)
+    })
+}
+
+// ============================================================================
+// General Tensor Ops & Native GPU Conv2d
+// ============================================================================
+#[no_mangle]
+pub extern "C" fn colure_scale_f32(x: CUdeviceptr, s: f32, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::scale_f32(x, s, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::scale_f32(&mut rt, x, s, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_fill_f32(out: CUdeviceptr, val: f32, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::fill_f32(out, val, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::fill_f32(&mut rt, out, val, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_fill_from_scalar_f32(
+    s: CUdeviceptr,
+    mul: f32,
+    out: CUdeviceptr,
+    n: i64,
+) -> c_int {
+    if is_cpu() {
+        cpu::fill_from_scalar_f32(s, mul, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::fill_from_scalar_f32(&mut rt, s, mul, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_add_scalar_f32(
+    x: CUdeviceptr,
+    val: f32,
+    out: CUdeviceptr,
+    n: i64,
+) -> c_int {
+    if is_cpu() {
+        cpu::add_scalar_f32(x, val, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::add_scalar_f32(&mut rt, x, val, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_div_f32(
+    a: CUdeviceptr,
+    b: CUdeviceptr,
+    out: CUdeviceptr,
+    n: i64,
+) -> c_int {
+    if is_cpu() {
+        cpu::div_f32(a, b, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::div_f32(&mut rt, a, b, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_exp_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::exp_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::unary_elem_f32(&mut rt, "exp_f32", x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_log_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::log_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::unary_elem_f32(&mut rt, "log_f32", x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_sqrt_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::sqrt_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::unary_elem_f32(&mut rt, "sqrt_f32", x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_transpose_2d_f32(
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    m: c_int,
+    n: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::transpose_2d_f32(src, dst, m as usize, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::transpose_2d_f32(&mut rt, src, dst, m, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_reduce_sum_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::reduce_sum_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::reduce_sum_f32(&mut rt, x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_im2col_f32(
+    x: CUdeviceptr,
+    cols: CUdeviceptr,
+    b: c_int,
+    c: c_int,
+    h: c_int,
+    w: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride: c_int,
+    pad: c_int,
+    ho: c_int,
+    wo: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::im2col_f32(
+            x,
+            cols,
+            b as usize,
+            c as usize,
+            h as usize,
+            w as usize,
+            kh as usize,
+            kw as usize,
+            stride as usize,
+            pad as usize,
+            ho as usize,
+            wo as usize,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::im2col_f32(&mut rt, x, cols, b, c, h, w, kh, kw, stride, pad, ho, wo)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_col2im_f32(
+    dcols: CUdeviceptr,
+    dx: CUdeviceptr,
+    b: c_int,
+    c: c_int,
+    h: c_int,
+    w: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride: c_int,
+    pad: c_int,
+    ho: c_int,
+    wo: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::col2im_f32(
+            dcols,
+            dx,
+            b as usize,
+            c as usize,
+            h as usize,
+            w as usize,
+            kh as usize,
+            kw as usize,
+            stride as usize,
+            pad as usize,
+            ho as usize,
+            wo as usize,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::col2im_f32(&mut rt, dcols, dx, b, c, h, w, kh, kw, stride, pad, ho, wo)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_nhwc_to_nchw_f32(
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    b: c_int,
+    hw: c_int,
+    c: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::nhwc_to_nchw_f32(src, dst, b as usize, hw as usize, c as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::layout_conv_f32(&mut rt, "nhwc_to_nchw_f32", src, dst, b, hw, c)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_nchw_to_nhwc_f32(
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    b: c_int,
+    hw: c_int,
+    c: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::nchw_to_nhwc_f32(src, dst, b as usize, hw as usize, c as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::layout_conv_f32(&mut rt, "nchw_to_nhwc_f32", src, dst, b, hw, c)
+    })
+}
+
+// ============================================================================
+// CUDA Graphs
+// ============================================================================
+#[no_mangle]
+pub extern "C" fn colure_graph_begin_capture() -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        kernels::ensure_all_kernels(&mut rt)?;
+        rt.graph_begin_capture()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_end_capture(out_handle: *mut u64) -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        let handle = rt.graph_end_capture()?;
+        if !out_handle.is_null() {
+            unsafe {
+                *out_handle = handle;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_abort_capture() -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        rt.graph_abort_capture();
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_launch(handle: u64) -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        rt.graph_launch(handle)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_graph_destroy(handle: u64) -> c_int {
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        rt.graph_destroy(handle)
+    })
+}
+
+// ============================================================================
+// General Tensor Ops & Native GPU Conv2d
+// ============================================================================
+#[no_mangle]
+pub extern "C" fn colure_scale_f32(x: CUdeviceptr, s: f32, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::scale_f32(x, s, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::scale_f32(&mut rt, x, s, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_fill_f32(out: CUdeviceptr, val: f32, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::fill_f32(out, val, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::fill_f32(&mut rt, out, val, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_fill_from_scalar_f32(
+    s: CUdeviceptr,
+    mul: f32,
+    out: CUdeviceptr,
+    n: i64,
+) -> c_int {
+    if is_cpu() {
+        cpu::fill_from_scalar_f32(s, mul, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::fill_from_scalar_f32(&mut rt, s, mul, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_add_scalar_f32(x: CUdeviceptr, val: f32, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::add_scalar_f32(x, val, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::add_scalar_f32(&mut rt, x, val, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_div_f32(a: CUdeviceptr, b: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::div_f32(a, b, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::div_f32(&mut rt, a, b, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_exp_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::exp_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::unary_elem_f32(&mut rt, "exp_f32", x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_log_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::log_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::unary_elem_f32(&mut rt, "log_f32", x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_sqrt_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::sqrt_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::unary_elem_f32(&mut rt, "sqrt_f32", x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_transpose_2d_f32(
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    m: c_int,
+    n: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::transpose_2d_f32(src, dst, m as usize, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::transpose_2d_f32(&mut rt, src, dst, m, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_reduce_sum_f32(x: CUdeviceptr, out: CUdeviceptr, n: i64) -> c_int {
+    if is_cpu() {
+        cpu::reduce_sum_f32(x, out, n as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::reduce_sum_f32(&mut rt, x, out, n)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_im2col_f32(
+    x: CUdeviceptr,
+    cols: CUdeviceptr,
+    b: c_int,
+    c: c_int,
+    h: c_int,
+    w: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride: c_int,
+    pad: c_int,
+    ho: c_int,
+    wo: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::im2col_f32(
+            x,
+            cols,
+            b as usize,
+            c as usize,
+            h as usize,
+            w as usize,
+            kh as usize,
+            kw as usize,
+            stride as usize,
+            pad as usize,
+            ho as usize,
+            wo as usize,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::im2col_f32(&mut rt, x, cols, b, c, h, w, kh, kw, stride, pad, ho, wo)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_col2im_f32(
+    dcols: CUdeviceptr,
+    dx: CUdeviceptr,
+    b: c_int,
+    c: c_int,
+    h: c_int,
+    w: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride: c_int,
+    pad: c_int,
+    ho: c_int,
+    wo: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::col2im_f32(
+            dcols,
+            dx,
+            b as usize,
+            c as usize,
+            h as usize,
+            w as usize,
+            kh as usize,
+            kw as usize,
+            stride as usize,
+            pad as usize,
+            ho as usize,
+            wo as usize,
+        );
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::col2im_f32(
+            &mut rt, dcols, dx, b, c, h, w, kh, kw, stride, pad, ho, wo,
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_nhwc_to_nchw_f32(
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    b: c_int,
+    hw: c_int,
+    c: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::nhwc_to_nchw_f32(src, dst, b as usize, hw as usize, c as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::layout_conv_f32(&mut rt, "nhwc_to_nchw_f32", src, dst, b, hw, c)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn colure_nchw_to_nhwc_f32(
+    src: CUdeviceptr,
+    dst: CUdeviceptr,
+    b: c_int,
+    hw: c_int,
+    c: c_int,
+) -> c_int {
+    if is_cpu() {
+        cpu::nchw_to_nhwc_f32(src, dst, b as usize, hw as usize, c as usize);
+        return 0;
+    }
+    cuda_only!({
+        let rt_lock = get_runtime()?;
+        let mut rt = rt_lock.lock().map_err(|_| "mutex poisoned".to_string())?;
+        rt.ensure_current()?;
+        ops::layout_conv_f32(&mut rt, "nchw_to_nhwc_f32", src, dst, b, hw, c)
+    })
+}

@@ -9,12 +9,15 @@ pub type CUcontext = *mut c_void;
 pub type CUstream = *mut c_void;
 pub type CUmodule = *mut c_void;
 pub type CUfunction = *mut c_void;
+pub type CUgraph = *mut c_void;
+pub type CUgraphExec = *mut c_void;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+pub const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
 
 pub type NvrtcResult = c_int;
 pub type NvrtcProgram = *mut c_void;
@@ -62,6 +65,16 @@ extern "C" {
 
     pub fn cuStreamCreate(phstream: *mut CUstream, flags: c_uint) -> CUresult;
     pub fn cuStreamSynchronize(hstream: CUstream) -> CUresult;
+    pub fn cuStreamBeginCapture_v2(hStream: CUstream, mode: c_int) -> CUresult;
+    pub fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -> CUresult;
+    pub fn cuGraphInstantiateWithFlags(
+        phGraphExec: *mut CUgraphExec,
+        hGraph: CUgraph,
+        flags: u64,
+    ) -> CUresult;
+    pub fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) -> CUresult;
+    pub fn cuGraphExecDestroy(hGraphExec: CUgraphExec) -> CUresult;
+    pub fn cuGraphDestroy(hGraph: CUgraph) -> CUresult;
 
     pub fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult;
     pub fn cuModuleGetFunction(

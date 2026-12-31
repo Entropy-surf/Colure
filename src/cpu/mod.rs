@@ -1348,6 +1348,246 @@ pub fn concat_qkv_rope_bwd(
     });
 }
 
+pub fn scale_f32(x_p: u64, s: f32, out_p: u64, n: usize) {
+    let (xa, oa) = (x_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let x = xa as *const f32;
+        let out = oa as *mut f32;
+        for i in start..end {
+            *out.add(i) = *x.add(i) * s;
+        }
+    });
+}
+
+pub fn fill_f32(out_p: u64, val: f32, n: usize) {
+    let oa = out_p as usize;
+    parallel_for(n, |start, end| unsafe {
+        let out = oa as *mut f32;
+        for i in start..end {
+            *out.add(i) = val;
+        }
+    });
+}
+
+pub fn fill_from_scalar_f32(s_p: u64, mul: f32, out_p: u64, n: usize) {
+    let val = unsafe { *(s_p as *const f32) } * mul;
+    fill_f32(out_p, val, n);
+}
+
+pub fn add_scalar_f32(x_p: u64, val: f32, out_p: u64, n: usize) {
+    let (xa, oa) = (x_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let x = xa as *const f32;
+        let out = oa as *mut f32;
+        for i in start..end {
+            *out.add(i) = *x.add(i) + val;
+        }
+    });
+}
+
+pub fn div_f32(a_p: u64, b_p: u64, out_p: u64, n: usize) {
+    let (aa, ba, oa) = (a_p as usize, b_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let a = aa as *const f32;
+        let b = ba as *const f32;
+        let out = oa as *mut f32;
+        for i in start..end {
+            *out.add(i) = *a.add(i) / *b.add(i);
+        }
+    });
+}
+
+pub fn exp_f32(x_p: u64, out_p: u64, n: usize) {
+    let (xa, oa) = (x_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let x = xa as *const f32;
+        let out = oa as *mut f32;
+        for i in start..end {
+            *out.add(i) = (*x.add(i)).exp();
+        }
+    });
+}
+
+pub fn log_f32(x_p: u64, out_p: u64, n: usize) {
+    let (xa, oa) = (x_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let x = xa as *const f32;
+        let out = oa as *mut f32;
+        for i in start..end {
+            *out.add(i) = (*x.add(i)).ln();
+        }
+    });
+}
+
+pub fn sqrt_f32(x_p: u64, out_p: u64, n: usize) {
+    let (xa, oa) = (x_p as usize, out_p as usize);
+    parallel_for(n, |start, end| unsafe {
+        let x = xa as *const f32;
+        let out = oa as *mut f32;
+        for i in start..end {
+            *out.add(i) = (*x.add(i)).sqrt();
+        }
+    });
+}
+
+pub fn transpose_2d_f32(src_p: u64, dst_p: u64, m: usize, n: usize) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    parallel_for(m, |start, end| unsafe {
+        let src = sa as *const f32;
+        let dst = da as *mut f32;
+        for r in start..end {
+            for c in 0..n {
+                *dst.add(c * m + r) = *src.add(r * n + c);
+            }
+        }
+    });
+}
+
+pub fn reduce_sum_f32(x_p: u64, out_p: u64, n: usize) {
+    unsafe {
+        let x = x_p as *const f32;
+        let mut sum = 0.0f64;
+        for i in 0..n {
+            sum += *x.add(i) as f64;
+        }
+        *(out_p as *mut f32) = sum as f32;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn im2col_f32(
+    x_p: u64,
+    cols_p: u64,
+    b: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    kh: usize,
+    kw: usize,
+    stride: usize,
+    pad: usize,
+    ho: usize,
+    wo: usize,
+) {
+    let (xa, ca) = (x_p as usize, cols_p as usize);
+    let k_dim = c * kh * kw;
+    let total_rows = b * ho * wo;
+    parallel_for(total_rows, |start, end| unsafe {
+        let x = xa as *const f32;
+        let cols = ca as *mut f32;
+        for row in start..end {
+            let ow = row % wo;
+            let tmp = row / wo;
+            let oh = tmp % ho;
+            let bi = tmp / ho;
+            let row_ptr = cols.add(row * k_dim);
+            let mut col = 0usize;
+            for ci in 0..c {
+                for khi in 0..kh {
+                    let ih = (oh * stride + khi) as isize - pad as isize;
+                    for kwi in 0..kw {
+                        let iw = (ow * stride + kwi) as isize - pad as isize;
+                        if ih >= 0 && ih < h as isize && iw >= 0 && iw < w as isize {
+                            *row_ptr.add(col) =
+                                *x.add(((bi * c + ci) * h + ih as usize) * w + iw as usize);
+                        } else {
+                            *row_ptr.add(col) = 0.0;
+                        }
+                        col += 1;
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn col2im_f32(
+    dcols_p: u64,
+    dx_p: u64,
+    b: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    kh: usize,
+    kw: usize,
+    stride: usize,
+    pad: usize,
+    ho: usize,
+    wo: usize,
+) {
+    let (dca, dxa) = (dcols_p as usize, dx_p as usize);
+    let k_dim = c * kh * kw;
+    parallel_for(b * c, |start, end| unsafe {
+        let dcols = dca as *const f32;
+        let dx = dxa as *mut f32;
+        for bc in start..end {
+            let bi = bc / c;
+            let ci = bc % c;
+            let row_base = bi * ho * wo;
+            for ih in 0..h {
+                for iw in 0..w {
+                    let mut acc = 0.0f32;
+                    for khi in 0..kh {
+                        let oh_num = ih as isize + pad as isize - khi as isize;
+                        if oh_num < 0 || !(oh_num as usize).is_multiple_of(stride) {
+                            continue;
+                        }
+                        let oh = oh_num as usize / stride;
+                        if oh >= ho {
+                            continue;
+                        }
+                        for kwi in 0..kw {
+                            let ow_num = iw as isize + pad as isize - kwi as isize;
+                            if ow_num < 0 || !(ow_num as usize).is_multiple_of(stride) {
+                                continue;
+                            }
+                            let ow = ow_num as usize / stride;
+                            if ow >= wo {
+                                continue;
+                            }
+                            let col = (ci * kh + khi) * kw + kwi;
+                            let row = row_base + oh * wo + ow;
+                            acc += *dcols.add(row * k_dim + col);
+                        }
+                    }
+                    *dx.add((bc * h + ih) * w + iw) = acc;
+                }
+            }
+        }
+    });
+}
+
+pub fn nhwc_to_nchw_f32(src_p: u64, dst_p: u64, b: usize, hw: usize, c: usize) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    parallel_for(b * hw, |start, end| unsafe {
+        let src = sa as *const f32;
+        let dst = da as *mut f32;
+        for bh in start..end {
+            let bi = bh / hw;
+            let hwi = bh % hw;
+            for ci in 0..c {
+                *dst.add((bi * c + ci) * hw + hwi) = *src.add(bh * c + ci);
+            }
+        }
+    });
+}
+
+pub fn nchw_to_nhwc_f32(src_p: u64, dst_p: u64, b: usize, hw: usize, c: usize) {
+    let (sa, da) = (src_p as usize, dst_p as usize);
+    parallel_for(b * hw, |start, end| unsafe {
+        let src = sa as *const f32;
+        let dst = da as *mut f32;
+        for bh in start..end {
+            let bi = bh / hw;
+            let hwi = bh % hw;
+            for ci in 0..c {
+                *dst.add(bh * c + ci) = *src.add((bi * c + ci) * hw + hwi);
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

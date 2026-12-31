@@ -129,7 +129,19 @@ class Tensor:
 
     @classmethod
     def ones(cls, shape: Tuple[int, ...], dtype: str = "float32", requires_grad: bool = False) -> "Tensor":
+        if dtype == "float32":
+            t = cls(shape, dtype=dtype, requires_grad=requires_grad)
+            if t.numel > 0:
+                _core.check(_core.lib.colure_fill_f32(t.ptr, 1.0, t.numel), "ones")
+            return t
         return cls.from_numpy(np.ones(shape, dtype=np.float32), requires_grad=requires_grad)
+
+    @classmethod
+    def full(cls, shape: Tuple[int, ...], value: float, requires_grad: bool = False) -> "Tensor":
+        t = cls(shape, dtype="float32", requires_grad=requires_grad)
+        if t.numel > 0:
+            _core.check(_core.lib.colure_fill_f32(t.ptr, float(value), t.numel), "full")
+        return t
 
     @classmethod
     def randn(cls, shape: Tuple[int, ...], std: float = 1.0, requires_grad: bool = False) -> "Tensor":
@@ -233,7 +245,17 @@ class Tensor:
                     fn(g)
 
     # ---- Core Ops ----
-    def __add__(self, other: "Tensor") -> "Tensor":
+    def __add__(self, other) -> "Tensor":
+        if isinstance(other, (int, float)):
+            val = float(other)
+            req = self.requires_grad and _GRAD_ENABLED
+            out = Tensor(self.shape, requires_grad=req, _parents=(self,) if req else ())
+            _core.check(_core.lib.colure_add_scalar_f32(self.ptr, val, out.ptr, self.numel), "add_scalar")
+            if req:
+                def _bwd(g):
+                    self._accum_grad(g)
+                out._backward_fn = _bwd
+            return out
         assert self.shape == other.shape, f"Shape mismatch: {self.shape} vs {other.shape}"
         req = (self.requires_grad or other.requires_grad) and _GRAD_ENABLED
         out = Tensor(self.shape, requires_grad=req, _parents=(self, other) if req else ())
@@ -247,7 +269,12 @@ class Tensor:
             out._backward_fn = _bwd
         return out
 
-    def __sub__(self, other: "Tensor") -> "Tensor":
+    def __radd__(self, other) -> "Tensor":
+        return self.__add__(other)
+
+    def __sub__(self, other) -> "Tensor":
+        if isinstance(other, (int, float)):
+            return self.__add__(-float(other))
         assert self.shape == other.shape
         req = (self.requires_grad or other.requires_grad) and _GRAD_ENABLED
         out = Tensor(self.shape, requires_grad=req, _parents=(self, other) if req else ())
@@ -257,13 +284,33 @@ class Tensor:
                 if self.requires_grad:
                     self._accum_grad(g.clone())
                 if other.requires_grad:
-                    neg = Tensor(g.shape, zero=True)
-                    _core.check(_core.lib.colure_axpy_f32(neg.ptr, g.ptr, -1.0, g.numel), "sub_bwd")
+                    neg = Tensor(g.shape)
+                    _core.check(_core.lib.colure_scale_f32(g.ptr, -1.0, neg.ptr, g.numel), "sub_bwd")
                     other._accum_grad(neg)
             out._backward_fn = _bwd
         return out
 
-    def __mul__(self, other: "Tensor") -> "Tensor":
+    def __rsub__(self, other) -> "Tensor":
+        if isinstance(other, (int, float)):
+            return Tensor.full(self.shape, float(other)) - self
+        return NotImplemented
+
+    def __neg__(self) -> "Tensor":
+        return self.__mul__(-1.0)
+
+    def __mul__(self, other) -> "Tensor":
+        if isinstance(other, (int, float)):
+            s = float(other)
+            req = self.requires_grad and _GRAD_ENABLED
+            out = Tensor(self.shape, requires_grad=req, _parents=(self,) if req else ())
+            _core.check(_core.lib.colure_scale_f32(self.ptr, s, out.ptr, self.numel), "scale")
+            if req:
+                def _bwd(g):
+                    da = Tensor(self.shape)
+                    _core.check(_core.lib.colure_scale_f32(g.ptr, s, da.ptr, self.numel), "scale_bwd")
+                    self._accum_grad(da)
+                out._backward_fn = _bwd
+            return out
         assert self.shape == other.shape
         req = (self.requires_grad or other.requires_grad) and _GRAD_ENABLED
         out = Tensor(self.shape, requires_grad=req, _parents=(self, other) if req else ())
@@ -280,6 +327,125 @@ class Tensor:
                     other._accum_grad(db)
             out._backward_fn = _bwd
         return out
+
+    def __rmul__(self, other) -> "Tensor":
+        return self.__mul__(other)
+
+    def __truediv__(self, other) -> "Tensor":
+        if isinstance(other, (int, float)):
+            return self.__mul__(1.0 / float(other))
+        assert self.shape == other.shape
+        req = (self.requires_grad or other.requires_grad) and _GRAD_ENABLED
+        out = Tensor(self.shape, requires_grad=req, _parents=(self, other) if req else ())
+        _core.check(_core.lib.colure_div_f32(self.ptr, other.ptr, out.ptr, self.numel), "div")
+        if req:
+            def _bwd(g):
+                if self.requires_grad:
+                    da = Tensor(self.shape)
+                    _core.check(_core.lib.colure_div_f32(g.ptr, other.ptr, da.ptr, self.numel), "div_bwd_a")
+                    self._accum_grad(da)
+                if other.requires_grad:
+                    bb = Tensor(other.shape)
+                    ga = Tensor(other.shape)
+                    pos = Tensor(other.shape)
+                    db = Tensor(other.shape)
+                    _core.check(_core.lib.colure_mul_f32(other.ptr, other.ptr, bb.ptr, other.numel), "div_bwd_bb")
+                    _core.check(_core.lib.colure_mul_f32(g.ptr, self.ptr, ga.ptr, other.numel), "div_bwd_ga")
+                    _core.check(_core.lib.colure_div_f32(ga.ptr, bb.ptr, pos.ptr, other.numel), "div_bwd_pos")
+                    _core.check(_core.lib.colure_scale_f32(pos.ptr, -1.0, db.ptr, other.numel), "div_bwd_b")
+                    other._accum_grad(db)
+            out._backward_fn = _bwd
+        return out
+
+    def __rtruediv__(self, other) -> "Tensor":
+        if isinstance(other, (int, float)):
+            return Tensor.full(self.shape, float(other)) / self
+        return NotImplemented
+
+    def exp(self) -> "Tensor":
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor(self.shape, requires_grad=req, _parents=(self,) if req else ())
+        _core.check(_core.lib.colure_exp_f32(self.ptr, out.ptr, self.numel), "exp")
+        if req:
+            out_saved = out.detach()
+            def _bwd(g):
+                dx = Tensor(self.shape)
+                _core.check(_core.lib.colure_mul_f32(g.ptr, out_saved.ptr, dx.ptr, self.numel), "exp_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    def log(self) -> "Tensor":
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor(self.shape, requires_grad=req, _parents=(self,) if req else ())
+        _core.check(_core.lib.colure_log_f32(self.ptr, out.ptr, self.numel), "log")
+        if req:
+            def _bwd(g):
+                dx = Tensor(self.shape)
+                _core.check(_core.lib.colure_div_f32(g.ptr, self.ptr, dx.ptr, self.numel), "log_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    def sqrt(self) -> "Tensor":
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor(self.shape, requires_grad=req, _parents=(self,) if req else ())
+        _core.check(_core.lib.colure_sqrt_f32(self.ptr, out.ptr, self.numel), "sqrt")
+        if req:
+            out_saved = out.detach()
+            def _bwd(g):
+                two_y = Tensor(self.shape)
+                dx = Tensor(self.shape)
+                _core.check(_core.lib.colure_scale_f32(out_saved.ptr, 2.0, two_y.ptr, self.numel), "sqrt_bwd_2y")
+                _core.check(_core.lib.colure_div_f32(g.ptr, two_y.ptr, dx.ptr, self.numel), "sqrt_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    def sum(self) -> "Tensor":
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor((1,), requires_grad=req, _parents=(self,) if req else ())
+        _core.check(_core.lib.colure_reduce_sum_f32(self.ptr, out.ptr, self.numel), "reduce_sum")
+        if req:
+            def _bwd(g):
+                dx = Tensor(self.shape)
+                _core.check(_core.lib.colure_fill_from_scalar_f32(g.ptr, 1.0, dx.ptr, self.numel), "sum_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    def mean(self) -> "Tensor":
+        inv_n = 1.0 / float(max(self.numel, 1))
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor((1,), requires_grad=req, _parents=(self,) if req else ())
+        tmp = Tensor((1,))
+        _core.check(_core.lib.colure_reduce_sum_f32(self.ptr, tmp.ptr, self.numel), "reduce_mean_sum")
+        _core.check(_core.lib.colure_scale_f32(tmp.ptr, inv_n, out.ptr, 1), "reduce_mean_scale")
+        if req:
+            def _bwd(g):
+                dx = Tensor(self.shape)
+                _core.check(_core.lib.colure_fill_from_scalar_f32(g.ptr, inv_n, dx.ptr, self.numel), "mean_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    def transpose(self) -> "Tensor":
+        assert self.ndim == 2, f"transpose() expects 2D tensor, got shape {self.shape}"
+        M, N = self.shape
+        req = self.requires_grad and _GRAD_ENABLED
+        out = Tensor((N, M), requires_grad=req, _parents=(self,) if req else ())
+        _core.check(_core.lib.colure_transpose_2d_f32(self.ptr, out.ptr, M, N), "transpose")
+        if req:
+            def _bwd(g):
+                dx = Tensor((M, N))
+                _core.check(_core.lib.colure_transpose_2d_f32(g.ptr, dx.ptr, N, M), "transpose_bwd")
+                self._accum_grad(dx)
+            out._backward_fn = _bwd
+        return out
+
+    @property
+    def T(self) -> "Tensor":
+        return self.transpose()
 
     def silu(self) -> "Tensor":
         return _unary_op(self, 0, "silu")
@@ -861,3 +1027,102 @@ def split_qkv_rope(
         v._backward_fn = _make_bwd(2)
 
     return q, k, v
+
+
+def conv2d(
+    x: Tensor,
+    weight: Tensor,
+    bias: Optional[Tensor] = None,
+    stride: int = 1,
+    padding: int = 0,
+    kH: Optional[int] = None,
+    kW: Optional[int] = None,
+) -> Tensor:
+    """
+    Native GPU/CPU 2D Convolution via im2col + Tensor-Core GEMM (zero-atomic col2im backward).
+    x: [B, C_in, H, W], weight: [C_out, C_in * kH * kW] (or [C_out, C_in, kH, kW]).
+    """
+    B, C_in, H, W = x.shape
+    if weight.ndim == 4:
+        C_out, w_cin, kh_w, kw_w = weight.shape
+        assert w_cin == C_in, f"Conv2d in_channels mismatch: {C_in} vs {w_cin}"
+        kH = kh_w if kH is None else kH
+        kW = kw_w if kW is None else kW
+    else:
+        C_out, K = weight.shape
+        if kH is None or kW is None:
+            side = int(math.isqrt(K // C_in))
+            kH = side if kH is None else kH
+            kW = side if kW is None else kW
+        assert K == C_in * kH * kW, f"Conv2d weight dim mismatch: {K} vs {C_in * kH * kW}"
+
+    K = C_in * kH * kW
+    Ho = (H + 2 * padding - kH) // stride + 1
+    Wo = (W + 2 * padding - kW) // stride + 1
+    M = B * Ho * Wo
+    N = C_out
+
+    req = (
+        x.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ) and _GRAD_ENABLED
+    parents = [x, weight] + ([bias] if bias is not None else [])
+    cols = Tensor((M, K))
+    _core.check(
+        _core.lib.colure_im2col_f32(x.ptr, cols.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo),
+        "conv2d_im2col",
+    )
+
+    out_nhwc = Tensor((M, N))
+    use_amp = _AMP_ENABLED
+    gemm_fn = _core.lib.colure_gemm_fp16_tc if use_amp else _core.lib.colure_gemm_f32
+    _core.check(gemm_fn(cols.ptr, weight.ptr, out_nhwc.ptr, M, N, K, 0, 1, 1.0, 0.0), "conv2d_gemm")
+    if bias is not None:
+        _core.check(_core.lib.colure_add_bias(out_nhwc.ptr, bias.ptr, M, N), "conv2d_add_bias")
+
+    out = Tensor((B, C_out, Ho, Wo), requires_grad=req, _parents=tuple(parents) if req else ())
+    _core.check(_core.lib.colure_nhwc_to_nchw_f32(out_nhwc.ptr, out.ptr, B, Ho * Wo, C_out), "conv2d_nhwc_nchw")
+
+    if req:
+        saved_cols = cols if weight.requires_grad else None
+
+        def _bwd(dy: Tensor):
+            bwd_gemm = _core.lib.colure_gemm_fp16_tc if use_amp else _core.lib.colure_gemm_f32
+            dy_nhwc = Tensor((M, N))
+            _core.check(
+                _core.lib.colure_nchw_to_nhwc_f32(dy.ptr, dy_nhwc.ptr, B, Ho * Wo, C_out),
+                "conv2d_bwd_nchw_nhwc",
+            )
+            if x.requires_grad:
+                dcols = Tensor((M, K))
+                _core.check(
+                    bwd_gemm(dy_nhwc.ptr, weight.ptr, dcols.ptr, M, K, N, 0, 0, 1.0, 0.0),
+                    "conv2d_bwd_dcols",
+                )
+                dx = Tensor((B, C_in, H, W))
+                _core.check(
+                    _core.lib.colure_col2im_f32(
+                        dcols.ptr, dx.ptr, B, C_in, H, W, kH, kW, stride, padding, Ho, Wo
+                    ),
+                    "conv2d_bwd_col2im",
+                )
+                x._accum_grad(dx)
+            if weight.requires_grad:
+                if weight.grad is None:
+                    weight.grad = Tensor(weight.shape)
+                    beta = 0.0
+                else:
+                    beta = 1.0
+                _core.check(
+                    bwd_gemm(dy_nhwc.ptr, saved_cols.ptr, weight.grad.ptr, N, K, M, 1, 0, 1.0, beta),
+                    "conv2d_bwd_dw",
+                )
+            if bias is not None and bias.requires_grad:
+                db = Tensor(bias.shape)
+                _core.check(_core.lib.colure_sum_rows(dy_nhwc.ptr, db.ptr, M, N), "conv2d_bwd_db")
+                bias._accum_grad(db)
+
+        out._backward_fn = _bwd
+
+    return out

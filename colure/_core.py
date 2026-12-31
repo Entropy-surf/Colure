@@ -254,6 +254,52 @@ lib.colure_concat_qkv_rope_bwd.argtypes = [
 ]
 lib.colure_concat_qkv_rope_bwd.restype = c_int
 
+# CUDA Graphs
+lib.colure_graph_begin_capture.argtypes = []
+lib.colure_graph_begin_capture.restype = c_int
+lib.colure_graph_end_capture.argtypes = [ctypes.POINTER(c_uint64)]
+lib.colure_graph_end_capture.restype = c_int
+lib.colure_graph_abort_capture.argtypes = []
+lib.colure_graph_abort_capture.restype = c_int
+lib.colure_graph_launch.argtypes = [c_uint64]
+lib.colure_graph_launch.restype = c_int
+lib.colure_graph_destroy.argtypes = [c_uint64]
+lib.colure_graph_destroy.restype = c_int
+
+# General Tensor Ops & Native GPU Conv2d
+lib.colure_scale_f32.argtypes = [c_ptr, c_float, c_ptr, c_int64]
+lib.colure_scale_f32.restype = c_int
+lib.colure_fill_f32.argtypes = [c_ptr, c_float, c_int64]
+lib.colure_fill_f32.restype = c_int
+lib.colure_fill_from_scalar_f32.argtypes = [c_ptr, c_float, c_ptr, c_int64]
+lib.colure_fill_from_scalar_f32.restype = c_int
+lib.colure_add_scalar_f32.argtypes = [c_ptr, c_float, c_ptr, c_int64]
+lib.colure_add_scalar_f32.restype = c_int
+lib.colure_div_f32.argtypes = [c_ptr, c_ptr, c_ptr, c_int64]
+lib.colure_div_f32.restype = c_int
+lib.colure_exp_f32.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_exp_f32.restype = c_int
+lib.colure_log_f32.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_log_f32.restype = c_int
+lib.colure_sqrt_f32.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_sqrt_f32.restype = c_int
+lib.colure_transpose_2d_f32.argtypes = [c_ptr, c_ptr, c_int, c_int]
+lib.colure_transpose_2d_f32.restype = c_int
+lib.colure_reduce_sum_f32.argtypes = [c_ptr, c_ptr, c_int64]
+lib.colure_reduce_sum_f32.restype = c_int
+lib.colure_im2col_f32.argtypes = [
+    c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int
+]
+lib.colure_im2col_f32.restype = c_int
+lib.colure_col2im_f32.argtypes = [
+    c_ptr, c_ptr, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int
+]
+lib.colure_col2im_f32.restype = c_int
+lib.colure_nhwc_to_nchw_f32.argtypes = [c_ptr, c_ptr, c_int, c_int, c_int]
+lib.colure_nhwc_to_nchw_f32.restype = c_int
+lib.colure_nchw_to_nhwc_f32.argtypes = [c_ptr, c_ptr, c_int, c_int, c_int]
+lib.colure_nchw_to_nhwc_f32.restype = c_int
+
 
 def check(code: int, op: str = "") -> None:
     if code != 0:

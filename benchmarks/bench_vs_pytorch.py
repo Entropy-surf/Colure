@@ -284,8 +284,31 @@ def bench_llm_training():
     co_ms = (time.perf_counter() - t0) * 1000 / 15
     co_vram = colure.cuda.max_memory_allocated() / 1e6
 
-    # Colure (Activation Checkpointing)
+    # Colure (Fused + FP16 AMP)
     del co_model, co_opt
+    colure.cuda.empty_cache()
+    colure.cuda.reset_peak_memory_stats()
+    co_amp = colure.nn.ColureLLM(vocab_size, dim, n_layers, n_heads, ffn_dim, use_checkpoint=False)
+    co_amp_opt = colure.optim.AdamW(co_amp.parameters(), lr=3e-4)
+    for _ in range(5):
+        with colure.amp.autocast(True):
+            _, loss = co_amp(xc, yc)
+        loss.backward()
+        co_amp_opt.step(zero_grad=True)
+    colure.cuda.synchronize()
+    colure.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    for _ in range(15):
+        with colure.amp.autocast(True):
+            _, loss = co_amp(xc, yc)
+        loss.backward()
+        co_amp_opt.step(zero_grad=True)
+    colure.cuda.synchronize()
+    amp_ms = (time.perf_counter() - t0) * 1000 / 15
+    amp_vram = colure.cuda.max_memory_allocated() / 1e6
+
+    # Colure (Activation Checkpointing)
+    del co_amp, co_amp_opt
     colure.cuda.empty_cache()
     colure.cuda.reset_peak_memory_stats()
     co_ckpt = colure.nn.ColureLLM(vocab_size, dim, n_layers, n_heads, ffn_dim, use_checkpoint=True)
@@ -308,6 +331,7 @@ def bench_llm_training():
     print(f"  Model: {pt_params/1e6:.1f}M params | Batch={B}x{T} ({tokens_per_step} tok/step)")
     print(f"  PyTorch Eager:        {pt_ms:7.2f} ms/step ({tokens_per_step/(pt_ms/1e3):7.0f} tok/s) | Peak VRAM: {pt_vram:6.1f} MB")
     print(f"  Colure (Fused):       {co_ms:7.2f} ms/step ({tokens_per_step/(co_ms/1e3):7.0f} tok/s) | Peak VRAM: {co_vram:6.1f} MB  ({pt_ms/co_ms:.2f}x speed, {pt_vram/co_vram:.2f}x less VRAM)")
+    print(f"  Colure (Fused+FP16):  {amp_ms:7.2f} ms/step ({tokens_per_step/(amp_ms/1e3):7.0f} tok/s) | Peak VRAM: {amp_vram:6.1f} MB  ({pt_ms/amp_ms:.2f}x speed, {pt_vram/amp_vram:.2f}x less VRAM)")
     print(f"  Colure (Checkpointed):{ckpt_ms:7.2f} ms/step ({tokens_per_step/(ckpt_ms/1e3):7.0f} tok/s) | Peak VRAM: {ckpt_vram:6.1f} MB  ({pt_vram/ckpt_vram:.2f}x less VRAM)")
 
 

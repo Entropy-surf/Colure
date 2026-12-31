@@ -8,7 +8,7 @@ import colure
 
 def _cmd_info() -> None:
     info = colure.cuda.device_info()
-    print(f"Colure {getattr(colure, '__version__', '0.8.0')}")
+    print(f"Colure {getattr(colure, '__version__', '1.0.0')}")
     print(f"  Active backend: {colure.get_device()}")
     print(f"  Device:         {info['name']}")
     print(f"  CC:             {info['compute_capability'][0]}.{info['compute_capability'][1]}")
